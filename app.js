@@ -10,6 +10,7 @@ const paddle = require('./paddle');
 const reminders = require('./reminders');
 const storage = require('./storage');
 const notifications = require('./notifications');
+const driveExports = require('./exports');
 const { parseMultipart } = require('./multipart');
 const { createZip } = require('./zip');
 const config = require('./config');
@@ -167,6 +168,10 @@ async function handleUploadPage(req, res, token, query) {
     items: data.items,
     uploadsByItem: data.byItem,
     flash: query.get('flash') || '',
+    branding: {
+      logoUrl: reminders.logoUrlFor(data.user),
+      accentColor: data.user && data.user.accent_color,
+    },
   }));
 }
 
@@ -175,6 +180,7 @@ async function handleUploadSubmit(req, res, token, itemId) {
   if (!data) return send(res, 404, 'Not found');
   const item = data.items.find((i) => i.id === Number(itemId));
   if (!item) return redirect(res, `/u/${token}`);
+  if (item.item_type === 'question') return redirect(res, `/u/${token}`);
 
   const raw = await readBody(req, MAX_MULTIPART_BODY);
   const { files } = parseMultipart(raw, req.headers['content-type']);
@@ -206,7 +212,7 @@ async function handleUploadSubmit(req, res, token, itemId) {
     return back('Sorry, that upload could not be saved. Please try again.');
   }
 
-  await db.insertUpload({
+  const uploadId = await db.insertUpload({
     requestId: data.request.id,
     itemId: item.id,
     originalName,
@@ -243,7 +249,68 @@ async function handleUploadSubmit(req, res, token, itemId) {
   } catch (err) {
     console.error('upload notification failed:', err.message);
   }
+
+  // Copy the file to the bookkeeper's Google Drive when connected, and
+  // on completion export anything missed plus the answers file. The
+  // exports module records its own status and never throws, so an
+  // export problem can never fail the client's upload.
+  const uploadRow = await db.findUploadById(uploadId);
+  if (uploadRow) {
+    await driveExports.exportUpload({
+      user: data.user,
+      client: data.client,
+      request: data.request,
+      upload: uploadRow,
+      data: file.data,
+    });
+  }
+  if (!wasComplete && newStatus === 'complete') {
+    await driveExports.exportCompletion({
+      user: data.user,
+      client: data.client,
+      request: data.request,
+      items: await db.listItemsByRequest(data.request.id),
+    });
+  }
   return back(`Received: ${originalName}. Thank you!`);
+}
+
+// The client types an answer to a question item on the same no-login
+// page. Answers count toward completion exactly like uploads.
+async function handleAnswerSubmit(req, res, token, itemId) {
+  const data = await loadPublicRequest(token);
+  if (!data) return send(res, 404, 'Not found');
+  const item = data.items.find((i) => i.id === Number(itemId));
+  const back = (msg) => redirect(res, `/u/${token}?flash=${encodeURIComponent(msg)}`);
+  if (!item || item.item_type !== 'question') return redirect(res, `/u/${token}`);
+  if (item.status === 'accepted') return back('That one is already accepted. Thank you!');
+
+  const form = await readForm(req);
+  const answer = String(form.answer || '').trim();
+  if (!answer) return back('Please type an answer first.');
+  if (answer.length > 5000) return back('That answer is too long. Please shorten it a little.');
+
+  await db.answerItem(item.id, answer);
+  const wasComplete = data.request.status === 'complete';
+  const newStatus = await db.refreshRequestStatus(data.request.id);
+  if (!wasComplete && newStatus === 'complete') {
+    try {
+      await notifications.notifyRequestComplete({
+        user: data.user,
+        client: data.client,
+        request: data.request,
+      });
+    } catch (err) {
+      console.error('completion notification failed:', err.message);
+    }
+    await driveExports.exportCompletion({
+      user: data.user,
+      client: data.client,
+      request: data.request,
+      items: await db.listItemsByRequest(data.request.id),
+    });
+  }
+  return back('Answer saved. Thank you!');
 }
 
 // --- bookkeeper area ---------------------------------------------------------------
@@ -296,14 +363,29 @@ async function handleClientDelete(req, res, user, clientId) {
   redirect(res, '/clients');
 }
 
+// One template item per line. Plain lines are file uploads; "Q: ..."
+// is a question with a short typed answer; "QL: ..." is a question
+// with a long answer box.
+function parseTemplateItems(raw) {
+  return String(raw || '')
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const long = /^QL:\s*(.+)$/i.exec(line);
+      if (long) return { label: long[1].trim(), itemType: 'question', answerKind: 'long' };
+      const short = /^Q:\s*(.+)$/i.exec(line);
+      if (short) return { label: short[1].trim(), itemType: 'question', answerKind: 'short' };
+      return { label: line, itemType: 'file', answerKind: null };
+    })
+    .filter((i) => i.label);
+}
+
 async function handleTemplates(req, res, user) {
   if (req.method === 'POST') {
     const form = await readForm(req);
     const name = String(form.name || '').trim();
-    const items = String(form.items || '')
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const items = parseTemplateItems(form.items);
     if (name && items.length) {
       await db.insertTemplate(user.id, name, items);
     }
@@ -345,9 +427,15 @@ async function handleCreateRequest(req, res, user) {
       !(template.is_builtin || template.user_id === user.id)) {
     return redirect(res, '/requests/new?error=' + encodeURIComponent('Please pick a client and a template.'));
   }
-  const itemLabels = (await db.listTemplateItems(template.id)).map((i) => i.label);
-  if (!itemLabels.length) {
+  const templateItems = await db.listTemplateItems(template.id);
+  if (!templateItems.length) {
     return redirect(res, '/requests/new?error=' + encodeURIComponent('That template has no items.'));
+  }
+  let schedule;
+  try {
+    schedule = reminders.parseSchedule(form.reminder_preset, form.reminder_custom);
+  } catch (err) {
+    return redirect(res, '/requests/new?error=' + encodeURIComponent(err.message));
   }
   const title =
     String(form.title || '').trim() ||
@@ -356,9 +444,16 @@ async function handleCreateRequest(req, res, user) {
     userId: user.id,
     client,
     templateId: template.id,
-    itemLabels,
+    items: templateItems.map((i) => ({
+      label: i.label,
+      itemType: i.item_type || 'file',
+      answerKind: i.answer_kind || null,
+    })),
     title,
     recurring: form.recurring === '1',
+    dueDate: reminders.cleanDueDate(form.due_date),
+    reminderDays: schedule.days,
+    reminderPreset: schedule.preset,
   });
   // Fire the day-0 messages right now, in this same cycle: the email is
   // attempted through the mailer and WhatsApp through the whatsapp
@@ -460,12 +555,29 @@ async function handleZip(req, res, user, requestId) {
     usedNames.add(name);
     files.push({ name, data: bytes, mtime: new Date(upload.uploaded_at) });
   }
+  // Questions travel with the files as one plain-text answers file.
+  if (items.some((i) => i.item_type === 'question')) {
+    const text = driveExports.buildAnswersText({ request, client, items });
+    files.push({
+      name: `${slug(client ? client.name : 'client')}/answers.txt`,
+      data: Buffer.from(text, 'utf8'),
+      mtime: new Date(),
+    });
+  }
   const zip = createZip(files);
   sendBuffer(res, 200, zip, {
     'Content-Type': 'application/zip',
     'Content-Disposition': `attachment; filename="${slug(request.title)}.zip"`,
     'Content-Length': zip.length,
   });
+}
+
+async function handleRequestDueDate(req, res, user, requestId) {
+  const request = await loadOwnedRequest(user, requestId);
+  if (!request) return send(res, 404, 'Not found');
+  const form = await readForm(req);
+  await db.updateRequestDueDate(request.id, reminders.cleanDueDate(form.due_date));
+  redirect(res, `/requests/${request.id}?notice=` + encodeURIComponent('Due date saved.'));
 }
 
 async function handleRequestDelete(req, res, user, requestId) {
@@ -485,14 +597,163 @@ async function handleRequestDelete(req, res, user, requestId) {
   redirect(res, '/dashboard');
 }
 
-async function handleSettings(req, res, user) {
-  if (req.method === 'POST') {
-    const form = await readForm(req);
-    await db.updateFirmName(user.id, String(form.firm_name || '').trim() || null);
-    const fresh = await db.findUserById(user.id);
-    return send(res, 200, views.settingsPage({ user: fresh, saved: true }));
+const LOGO_MAX_BYTES = 2 * 1024 * 1024;
+const LOGO_EXTS = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.webp': 'image/webp',
+};
+
+async function driveStateFor(user) {
+  if (!driveExports.driveConfigured()) {
+    return { configured: false, connected: false, accountEmail: null };
   }
-  send(res, 200, views.settingsPage({ user, saved: false }));
+  const row = await db.getIntegration(user.id, 'google_drive');
+  return {
+    configured: true,
+    connected: Boolean(row && row.refresh_token),
+    accountEmail: row ? row.account_email : null,
+  };
+}
+
+async function renderSettings(res, user, { saved = false, error = '' } = {}) {
+  const fresh = (await db.findUserById(user.id)) || user;
+  send(
+    res,
+    error ? 400 : 200,
+    views.settingsPage({ user: fresh, saved, error, drive: await driveStateFor(fresh) })
+  );
+}
+
+async function handleSettings(req, res, user) {
+  if (req.method !== 'POST') return renderSettings(res, user);
+
+  // The settings form is multipart (it carries the logo file).
+  let fields = {};
+  let files = [];
+  const contentType = req.headers['content-type'] || '';
+  if (contentType.includes('multipart/form-data')) {
+    const raw = await readBody(req, MAX_MULTIPART_BODY);
+    ({ fields, files } = parseMultipart(raw, contentType));
+  } else {
+    fields = await readForm(req);
+  }
+
+  const firmName = String(fields.firm_name || '').trim() || null;
+  const accentRaw = String(fields.accent_color || '').trim();
+  if (accentRaw && !/^#[0-9a-fA-F]{6}$/.test(accentRaw)) {
+    return renderSettings(res, user, {
+      error: 'Accent colour must be a hex colour like #2f5cff.',
+    });
+  }
+
+  const logoFile = files.find((f) => f.fieldName === 'logo' && f.filename);
+  let logoStored = null;
+  let logoContentType = null;
+  if (logoFile) {
+    const originalName = cleanFilename(logoFile.filename);
+    const ext = nodePath.extname(originalName).toLowerCase();
+    if (!LOGO_EXTS[ext]) {
+      return renderSettings(res, user, {
+        error: 'Logo must be a PNG, JPG, SVG or WebP image.',
+      });
+    }
+    if (logoFile.data.length > LOGO_MAX_BYTES) {
+      return renderSettings(res, user, { error: 'Logo is too large (2 MB max).' });
+    }
+    logoContentType = LOGO_EXTS[ext];
+    try {
+      logoStored = await storage.storeUpload({
+        userId: user.id,
+        clientId: 'brand',
+        requestId: 'logo',
+        storedName: `logo-${Date.now()}${ext}`,
+        data: logoFile.data,
+        contentType: logoContentType,
+      });
+    } catch (err) {
+      console.error('logo storage failed:', err.message);
+      return renderSettings(res, user, { error: 'The logo could not be saved. Please try again.' });
+    }
+  }
+
+  await db.updateFirmName(user.id, firmName);
+  if (accentRaw) await db.updateAccentColor(user.id, accentRaw.toLowerCase());
+  if (logoStored) {
+    // Best-effort cleanup of the previous logo's bytes.
+    if (user.logo_rel_path || user.logo_blob_url) {
+      await storage.deleteUpload({
+        blob_url: user.logo_blob_url,
+        rel_path: user.logo_rel_path,
+      });
+    }
+    await db.updateUserLogo(user.id, {
+      relPath: logoStored.relPath,
+      blobUrl: logoStored.blobUrl,
+      blobPathname: logoStored.blobPathname,
+      contentType: logoContentType,
+    });
+  }
+  return renderSettings(res, user, { saved: true });
+}
+
+// Public logo file for a firm (used by client pages and emails, which
+// have no session). Only ever serves the owner's own uploaded logo.
+async function handleBrandLogo(req, res, userId) {
+  const owner = await db.findUserById(Number(userId));
+  if (!owner || !owner.logo_rel_path) {
+    res.writeHead(404);
+    return res.end();
+  }
+  let data;
+  try {
+    data = await storage.readUploadBytes({
+      blob_url: owner.logo_blob_url,
+      rel_path: owner.logo_rel_path,
+    });
+  } catch {
+    res.writeHead(404);
+    return res.end();
+  }
+  sendBuffer(res, 200, data, {
+    'Content-Type': owner.logo_content_type || 'application/octet-stream',
+    'Content-Length': data.length,
+    'Cache-Control': 'public, max-age=300',
+  });
+}
+
+// --- Google Drive connection (OAuth) -------------------------------------
+
+async function handleDriveConnect(req, res, user) {
+  if (!driveExports.driveConfigured()) return redirect(res, '/settings');
+  const state = db.newToken();
+  redirect(res, driveExports.driveAuthUrl(state), {
+    'Set-Cookie': `drive_state=${state}; HttpOnly; Path=/; SameSite=Lax; Max-Age=600`,
+  });
+}
+
+async function handleDriveCallback(req, res, user, query) {
+  const cookie = req.headers.cookie || '';
+  const match = cookie.match(/(?:^|;\s*)drive_state=([a-f0-9]+)/);
+  const clearCookie = 'drive_state=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0';
+  try {
+    if (!query.get('code') || !match || query.get('state') !== match[1]) {
+      throw new Error('Drive connection could not be verified. Please try again.');
+    }
+    const { refreshToken, accountEmail } = await driveExports.exchangeDriveCode(query.get('code'));
+    await db.upsertIntegration(user.id, 'google_drive', { refreshToken, accountEmail });
+  } catch (err) {
+    console.error('drive connect failed:', err.message);
+    return redirect(res, '/settings', { 'Set-Cookie': clearCookie });
+  }
+  redirect(res, '/settings', { 'Set-Cookie': clearCookie });
+}
+
+async function handleDriveDisconnect(req, res, user) {
+  await db.deleteIntegration(user.id, 'google_drive');
+  redirect(res, '/settings');
 }
 
 async function handleBilling(req, res, user) {
@@ -576,11 +837,17 @@ async function handleRequest(req, res) {
     }
 
     let m;
+    if ((m = path.match(/^\/brand\/logo\/(\d+)$/)) && method === 'GET') {
+      return handleBrandLogo(req, res, m[1]);
+    }
     if ((m = path.match(/^\/u\/([a-f0-9]+)$/)) && method === 'GET') {
       return handleUploadPage(req, res, m[1], url.searchParams);
     }
     if ((m = path.match(/^\/u\/([a-f0-9]+)\/upload\/(\d+)$/)) && method === 'POST') {
       return handleUploadSubmit(req, res, m[1], m[2]);
+    }
+    if ((m = path.match(/^\/u\/([a-f0-9]+)\/answer\/(\d+)$/)) && method === 'POST') {
+      return handleAnswerSubmit(req, res, m[1], m[2]);
     }
 
     // Everything below requires a signed-in bookkeeper.
@@ -602,8 +869,16 @@ async function handleRequest(req, res) {
       return handleDownload(req, res, user, m[1], m[2]);
     }
     if ((m = path.match(/^\/requests\/(\d+)\/zip$/)) && method === 'GET') return handleZip(req, res, user, m[1]);
+    if ((m = path.match(/^\/requests\/(\d+)\/duedate$/)) && method === 'POST') {
+      return handleRequestDueDate(req, res, user, m[1]);
+    }
     if ((m = path.match(/^\/requests\/(\d+)\/delete$/)) && method === 'POST') return handleRequestDelete(req, res, user, m[1]);
     if (path === '/settings' && (method === 'GET' || method === 'POST')) return handleSettings(req, res, user);
+    if (path === '/settings/drive/connect' && method === 'GET') return handleDriveConnect(req, res, user);
+    if (path === '/settings/drive/callback' && method === 'GET') {
+      return handleDriveCallback(req, res, user, url.searchParams);
+    }
+    if (path === '/settings/drive/disconnect' && method === 'POST') return handleDriveDisconnect(req, res, user);
     if (path === '/billing' && method === 'GET') return handleBilling(req, res, user);
 
     send(res, 404, views.messagePage({

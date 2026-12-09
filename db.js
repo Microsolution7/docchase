@@ -86,6 +86,7 @@ const ID_TABLES = new Set([
   'uploads',
   'reminders',
   'payments_log',
+  'user_integrations',
 ]);
 
 async function neonExecute(sql, args = []) {
@@ -144,6 +145,11 @@ const SCHEMA_STATEMENTS = [
     email         TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
     firm_name     TEXT,
+    logo_rel_path      TEXT,
+    logo_blob_url      TEXT,
+    logo_blob_pathname TEXT,
+    logo_content_type  TEXT,
+    accent_color  TEXT,
     plan          TEXT NOT NULL DEFAULT 'free',
     paddle_customer_id    TEXT,
     paddle_subscription_id TEXT,
@@ -174,6 +180,8 @@ const SCHEMA_STATEMENTS = [
     id          ${ID},
     template_id ${REF} NOT NULL REFERENCES templates(id),
     label       TEXT NOT NULL,
+    item_type   TEXT NOT NULL DEFAULT 'file',
+    answer_kind TEXT,
     position    INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE TABLE IF NOT EXISTS requests (
@@ -186,6 +194,9 @@ const SCHEMA_STATEMENTS = [
     status       TEXT NOT NULL DEFAULT 'open',
     recurring    INTEGER NOT NULL DEFAULT 0,
     next_run_at  TEXT,
+    due_date       TEXT,
+    reminder_days  TEXT,
+    reminder_preset TEXT,
     created_at   TEXT NOT NULL,
     completed_at TEXT
   )`,
@@ -193,6 +204,9 @@ const SCHEMA_STATEMENTS = [
     id          ${ID},
     request_id  ${REF} NOT NULL REFERENCES requests(id),
     label       TEXT NOT NULL,
+    item_type   TEXT NOT NULL DEFAULT 'file',
+    answer_kind TEXT,
+    answer      TEXT,
     position    INTEGER NOT NULL DEFAULT 0,
     status      TEXT NOT NULL DEFAULT 'pending',
     review_note TEXT,
@@ -209,6 +223,8 @@ const SCHEMA_STATEMENTS = [
     blob_pathname TEXT,
     size          INTEGER NOT NULL DEFAULT 0,
     content_type  TEXT,
+    export_status TEXT,
+    export_detail TEXT,
     uploaded_at   TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS reminders (
@@ -232,29 +248,76 @@ const SCHEMA_STATEMENTS = [
     payload_json    TEXT,
     created_at      TEXT NOT NULL
   )`,
+  // Connected third-party accounts per bookkeeper (e.g. Google Drive
+  // for automatic file export). One row per (user, provider); the
+  // refresh token is the only credential stored.
+  `CREATE TABLE IF NOT EXISTS user_integrations (
+    id            ${ID},
+    user_id       ${REF} NOT NULL REFERENCES users(id),
+    provider      TEXT NOT NULL,
+    refresh_token TEXT,
+    account_email TEXT,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    UNIQUE(user_id, provider)
+  )`,
 ];
 
 async function ensureSchema() {
   for (const sql of SCHEMA_STATEMENTS) await execute(sql);
-  await ensureUploadStorageColumns();
+  await ensureUpgradeColumns();
 }
 
-// The uploads table gained blob_url / blob_pathname when permanent cloud
-// storage (Vercel Blob) was added. CREATE TABLE IF NOT EXISTS does not
-// add columns to a table that already exists, so databases created
-// before that upgrade are migrated here. New databases get the columns
-// from the CREATE TABLE above and this is a no-op for them.
-async function ensureUploadStorageColumns() {
+// Columns added after the first release. CREATE TABLE IF NOT EXISTS
+// does not add columns to a table that already exists, so databases
+// created before an upgrade are migrated here. New databases get the
+// columns from the CREATE TABLE statements above and every check below
+// is a no-op for them.
+//   - uploads.blob_url / blob_pathname: permanent cloud storage
+//     (Vercel Blob) upgrade.
+//   - item_type / answer_kind / answer: question-and-answer checklist
+//     items alongside file uploads.
+//   - requests.due_date / reminder_days / reminder_preset: customisable
+//     reminder schedules and due dates.
+//   - users logo + accent_color: client-page branding.
+//   - uploads.export_status / export_detail: Google Drive auto-export.
+const UPGRADE_COLUMNS = [
+  ['uploads', 'blob_url', 'TEXT'],
+  ['uploads', 'blob_pathname', 'TEXT'],
+  ['uploads', 'export_status', 'TEXT'],
+  ['uploads', 'export_detail', 'TEXT'],
+  ['template_items', 'item_type', "TEXT NOT NULL DEFAULT 'file'"],
+  ['template_items', 'answer_kind', 'TEXT'],
+  ['request_items', 'item_type', "TEXT NOT NULL DEFAULT 'file'"],
+  ['request_items', 'answer_kind', 'TEXT'],
+  ['request_items', 'answer', 'TEXT'],
+  ['requests', 'due_date', 'TEXT'],
+  ['requests', 'reminder_days', 'TEXT'],
+  ['requests', 'reminder_preset', 'TEXT'],
+  ['users', 'logo_rel_path', 'TEXT'],
+  ['users', 'logo_blob_url', 'TEXT'],
+  ['users', 'logo_blob_pathname', 'TEXT'],
+  ['users', 'logo_content_type', 'TEXT'],
+  ['users', 'accent_color', 'TEXT'],
+];
+
+async function ensureUpgradeColumns() {
   if (useNeon) {
-    await execute('ALTER TABLE uploads ADD COLUMN IF NOT EXISTS blob_url TEXT');
-    await execute('ALTER TABLE uploads ADD COLUMN IF NOT EXISTS blob_pathname TEXT');
+    for (const [table, column, type] of UPGRADE_COLUMNS) {
+      await execute(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${column} ${type}`);
+    }
     return;
   }
-  const cols = await queryAll('PRAGMA table_info(uploads)');
-  const names = new Set(cols.map((c) => c.name));
-  if (!names.has('blob_url')) await execute('ALTER TABLE uploads ADD COLUMN blob_url TEXT');
-  if (!names.has('blob_pathname')) {
-    await execute('ALTER TABLE uploads ADD COLUMN blob_pathname TEXT');
+  const cache = {};
+  for (const [table, column, type] of UPGRADE_COLUMNS) {
+    if (!cache[table]) {
+      const cols = await queryAll(`PRAGMA table_info(${table})`);
+      cache[table] = new Set(cols.map((c) => c.name));
+    }
+    if (!cache[table].has(column)) {
+      await execute(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+      cache[table].add(column);
+    }
   }
 }
 
@@ -263,14 +326,103 @@ async function ensureUploadStorageColumns() {
 // name so reboots do not duplicate them.
 // ---------------------------------------------------------------------------
 
+// Built-in items are written compactly: a plain string is a file-upload
+// item; an object { q: 'label', kind: 'short' | 'long' } is a
+// question-and-answer item the client types an answer to.
+const F = (label) => ({ label, itemType: 'file', answerKind: null });
+const Q = (label, kind = 'short') => ({ label, itemType: 'question', answerKind: kind });
+
 const BUILTIN_TEMPLATES = [
   {
     name: 'Monthly Bookkeeping Pack',
-    items: ['Bank statements', 'Receipts', 'Sales invoices', 'Payroll records'],
+    items: [F('Bank statements'), F('Receipts'), F('Sales invoices'), F('Payroll records')],
   },
   {
     name: 'Tax Season Pack',
-    items: ['Photo ID', 'Income documents', 'Expense receipts', 'Previous tax return'],
+    items: [F('Photo ID'), F('Income documents'), F('Expense receipts'), F('Previous tax return')],
+  },
+  {
+    name: 'New Client Onboarding Pack',
+    items: [
+      F('Photo ID'),
+      Q('Legal business name (exactly as registered)'),
+      F('Signed engagement letter'),
+      Q('Previous accountant or bookkeeper (name and contact, or "none")', 'long'),
+      Q('Bank details for refunds and payments', 'long'),
+      F('Business registration or incorporation document'),
+      Q('How do you prefer we contact you: email, phone or WhatsApp?'),
+    ],
+  },
+  {
+    name: 'Month-End Close Pack',
+    items: [
+      F('Bank statements for all accounts'),
+      F('Credit card statements'),
+      F('Receipts and expense invoices'),
+      F('Sales invoices issued this month'),
+      Q('Any loans, finance or new assets started this month?', 'long'),
+      Q('Anything unusual we should know about this month?', 'long'),
+    ],
+  },
+  {
+    name: 'Payroll Pack',
+    items: [
+      F('Timesheets or hours worked'),
+      Q('New starters this period (names, start dates, pay rates)', 'long'),
+      Q('Leavers this period (names and last working days)', 'long'),
+      Q('Bonuses, overtime or pay changes to apply', 'long'),
+      F('Pension or benefits reports'),
+    ],
+  },
+  {
+    name: 'Quarterly Sales Tax / VAT Pack',
+    items: [
+      F('Sales invoices for the quarter'),
+      F('Purchase invoices and receipts'),
+      F('Bank statements for the quarter'),
+      Q('Any sales to customers outside your country this quarter?', 'long'),
+      Q('Any large purchases or imports we should know about?', 'long'),
+    ],
+  },
+  {
+    name: 'Year-End Pack',
+    items: [
+      F('Bank statements for the full year'),
+      F('Loan and credit card statements (year-end balances)'),
+      F('Fixed asset purchase invoices'),
+      Q('Stock or inventory count at year end (value, or "not applicable")'),
+      Q('Any unpaid customer invoices or bad debts at year end?', 'long'),
+      Q('Any changes to the business this year (new owners, new activities, closures)?', 'long'),
+    ],
+  },
+  {
+    name: 'Expense Receipts Pack',
+    items: [
+      F('Receipt photos for this period'),
+      F('Mileage log or travel records'),
+      F('Meals and entertainment receipts'),
+      Q('Any expenses paid personally that the business should repay?', 'long'),
+    ],
+  },
+  {
+    name: 'Bank and Card Statements Pack',
+    items: [
+      F('Main business bank statement'),
+      F('Savings or secondary account statement'),
+      F('Business credit card statement'),
+      Q('Any unexplained transactions we will see on these statements?', 'long'),
+    ],
+  },
+  {
+    name: 'Business Tax Return Pack',
+    items: [
+      F('Year-end financial reports (if you have them)'),
+      F('Previous year tax return'),
+      F('Payroll year-end summary'),
+      F('Sales tax / VAT returns filed this year'),
+      Q('Any new income sources or one-off transactions this year?', 'long'),
+      Q('Director or owner loans: amounts taken or repaid this year', 'long'),
+    ],
   },
 ];
 
@@ -286,10 +438,10 @@ async function seedBuiltins() {
       [tpl.name, now()]
     );
     let pos = 0;
-    for (const label of tpl.items) {
+    for (const item of tpl.items) {
       await execute(
-        'INSERT INTO template_items (template_id, label, position) VALUES (?, ?, ?)',
-        [info.lastInsertRowid, label, pos++]
+        'INSERT INTO template_items (template_id, label, item_type, answer_kind, position) VALUES (?, ?, ?, ?, ?)',
+        [info.lastInsertRowid, item.label, item.itemType, item.answerKind, pos++]
       );
     }
   }
@@ -344,6 +496,53 @@ async function updateFirmName(userId, firmName) {
   await execute('UPDATE users SET firm_name = ? WHERE id = ?', [firmName, userId]);
 }
 
+async function updateAccentColor(userId, accentColor) {
+  await execute('UPDATE users SET accent_color = ? WHERE id = ?', [accentColor, userId]);
+}
+
+// Branding logo, stored through the storage layer like uploads: the
+// record carries the same disk/blob field pair.
+async function updateUserLogo(userId, { relPath, blobUrl, blobPathname, contentType }) {
+  await execute(
+    `UPDATE users SET logo_rel_path = ?, logo_blob_url = ?, logo_blob_pathname = ?,
+       logo_content_type = ? WHERE id = ?`,
+    [relPath, blobUrl, blobPathname, contentType, userId]
+  );
+}
+
+// --- integrations (connected export accounts, e.g. Google Drive) ---
+async function getIntegration(userId, provider) {
+  return queryOne('SELECT * FROM user_integrations WHERE user_id = ? AND provider = ?', [
+    userId,
+    provider,
+  ]);
+}
+
+async function upsertIntegration(userId, provider, { refreshToken, accountEmail }) {
+  const existing = await getIntegration(userId, provider);
+  if (existing) {
+    await execute(
+      `UPDATE user_integrations SET refresh_token = ?, account_email = ?, updated_at = ?
+        WHERE user_id = ? AND provider = ?`,
+      [refreshToken, accountEmail || null, now(), userId, provider]
+    );
+    return existing.id;
+  }
+  const info = await execute(
+    `INSERT INTO user_integrations (user_id, provider, refresh_token, account_email, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    [userId, provider, refreshToken, accountEmail || null, now(), now()]
+  );
+  return info.lastInsertRowid;
+}
+
+async function deleteIntegration(userId, provider) {
+  await execute('DELETE FROM user_integrations WHERE user_id = ? AND provider = ?', [
+    userId,
+    provider,
+  ]);
+}
+
 // --- sessions ---
 async function insertSession(token, userId, createdAt) {
   await execute('INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)', [
@@ -388,6 +587,7 @@ async function deleteClient(id, userId) {
 }
 
 // --- templates ---
+// items: [{ label, itemType: 'file' | 'question', answerKind: 'short' | 'long' | null }]
 async function insertTemplate(userId, name, items) {
   const info = await execute(
     'INSERT INTO templates (user_id, name, is_builtin, created_at) VALUES (?, ?, 0, ?)',
@@ -395,10 +595,10 @@ async function insertTemplate(userId, name, items) {
   );
   const templateId = info.lastInsertRowid;
   let pos = 0;
-  for (const label of items) {
+  for (const item of items) {
     await execute(
-      'INSERT INTO template_items (template_id, label, position) VALUES (?, ?, ?)',
-      [templateId, label, pos++]
+      'INSERT INTO template_items (template_id, label, item_type, answer_kind, position) VALUES (?, ?, ?, ?, ?)',
+      [templateId, item.label, item.itemType || 'file', item.answerKind || null, pos++]
     );
   }
   return templateId;
@@ -433,23 +633,62 @@ async function deleteTemplate(id, userId) {
 }
 
 // --- requests ---
-async function insertRequest({ userId, clientId, templateId, title, recurring, nextRunAt }) {
+async function insertRequest({
+  userId,
+  clientId,
+  templateId,
+  title,
+  recurring,
+  nextRunAt,
+  dueDate = null,
+  reminderDays = null,
+  reminderPreset = null,
+}) {
   const info = await execute(
     `INSERT INTO requests
        (user_id, client_id, template_id, title, token, status, recurring,
-        next_run_at, created_at)
-     VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
-    [userId, clientId, templateId || null, title, newToken(), recurring ? 1 : 0, nextRunAt || null, now()]
+        next_run_at, due_date, reminder_days, reminder_preset, created_at)
+     VALUES (?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)`,
+    [
+      userId,
+      clientId,
+      templateId || null,
+      title,
+      newToken(),
+      recurring ? 1 : 0,
+      nextRunAt || null,
+      dueDate || null,
+      reminderDays ? JSON.stringify(reminderDays) : null,
+      reminderPreset || null,
+      now(),
+    ]
   );
   return info.lastInsertRowid;
 }
 
-async function insertRequestItem(requestId, label, position) {
+async function insertRequestItem(requestId, item, position) {
+  const normalized =
+    typeof item === 'string'
+      ? { label: item, itemType: 'file', answerKind: null }
+      : item;
   const info = await execute(
-    'INSERT INTO request_items (request_id, label, position, status, created_at) VALUES (?, ?, ?, ?, ?)',
-    [requestId, label, position, 'pending', now()]
+    `INSERT INTO request_items (request_id, label, item_type, answer_kind, position, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      requestId,
+      normalized.label,
+      normalized.itemType || 'file',
+      normalized.answerKind || null,
+      position,
+      'pending',
+      now(),
+    ]
   );
   return info.lastInsertRowid;
+}
+
+async function updateRequestDueDate(requestId, dueDate) {
+  await execute('UPDATE requests SET due_date = ? WHERE id = ?', [dueDate || null, requestId]);
 }
 
 async function findRequestById(id) {
@@ -486,16 +725,41 @@ async function updateItemStatus(itemId, status, reviewNote) {
     reviewNote,
     itemId,
   ]);
+  // Sending a question item back clears the typed answer, so the item
+  // is genuinely unanswered again and the client re-answers from
+  // scratch (file items never carry an answer, so this is a no-op for
+  // them).
+  if (status === 'sent_back') {
+    await execute('UPDATE request_items SET answer = NULL WHERE id = ?', [itemId]);
+  }
 }
 
-// Recompute a request's status from its items: complete when every item
-// has a live upload (status 'uploaded' or 'accepted'); open otherwise.
-// Returns the new status.
+// Record the client's typed answer to a question item.
+async function answerItem(itemId, answer) {
+  await execute(
+    `UPDATE request_items SET answer = ?, status = 'answered', review_note = NULL
+      WHERE id = ?`,
+    [answer, itemId]
+  );
+}
+
+// Is this checklist item satisfied? File items need a live upload
+// ('uploaded' or 'accepted'); question items need a typed answer
+// ('answered' or 'accepted'). One rule, used by status refresh, the
+// dashboard, and the client page progress.
+function itemSatisfied(item) {
+  if (item.item_type === 'question') {
+    return item.status === 'answered' || item.status === 'accepted';
+  }
+  return item.status === 'uploaded' || item.status === 'accepted';
+}
+
+// Recompute a request's status from its items: complete when every
+// item is satisfied (uploads in place, questions answered); open
+// otherwise. Returns the new status.
 async function refreshRequestStatus(requestId) {
   const items = await listItemsByRequest(requestId);
-  const complete =
-    items.length > 0 &&
-    items.every((i) => i.status === 'uploaded' || i.status === 'accepted');
+  const complete = items.length > 0 && items.every(itemSatisfied);
   const request = await findRequestById(requestId);
   if (!request) return null;
   const newStatus = complete ? 'complete' : 'open';
@@ -581,6 +845,17 @@ async function findUploadById(id) {
   return queryOne('SELECT * FROM uploads WHERE id = ?', [id]);
 }
 
+// Record the outcome of an automatic export attempt (Google Drive) on
+// the upload row: status 'exported' or 'failed', detail carries the
+// Drive file id or the failure reason.
+async function updateUploadExport(uploadId, status, detail) {
+  await execute('UPDATE uploads SET export_status = ?, export_detail = ? WHERE id = ?', [
+    status,
+    detail || null,
+    uploadId,
+  ]);
+}
+
 // --- reminders ---
 async function insertReminder({ requestId, channel, step, dueAt }) {
   const info = await execute(
@@ -662,6 +937,12 @@ module.exports = {
   findUserByPaddleCustomerId,
   updateUserPlan,
   updateFirmName,
+  updateAccentColor,
+  updateUserLogo,
+  // integrations
+  getIntegration,
+  upsertIntegration,
+  deleteIntegration,
   // sessions
   insertSession,
   findSession,
@@ -681,12 +962,15 @@ module.exports = {
   // requests
   insertRequest,
   insertRequestItem,
+  updateRequestDueDate,
   findRequestById,
   findRequestByToken,
   listRequestsByUser,
   listItemsByRequest,
   findItemById,
   updateItemStatus,
+  answerItem,
+  itemSatisfied,
   refreshRequestStatus,
   listDueRecurring,
   clearNextRun,
@@ -696,6 +980,7 @@ module.exports = {
   listUploadsByRequest,
   listUploadsByItem,
   findUploadById,
+  updateUploadExport,
   // reminders
   insertReminder,
   listRemindersByRequest,

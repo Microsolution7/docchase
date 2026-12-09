@@ -20,6 +20,25 @@ module.exports = {
   // request itself; reminders stop automatically once a request completes.
   REMINDER_DAYS: [0, 3, 5, 7],
 
+  // Reminder rhythms the bookkeeper can pick when creating a request.
+  // "tax" also gets one extra reminder on the day before the due date
+  // when a due date is set. "custom" is validated from free text
+  // (comma-separated day numbers) in reminders.parseSchedule.
+  REMINDER_PRESETS: {
+    default: { label: 'Standard: days 0, 3, 5, 7', days: [0, 3, 5, 7] },
+    gentle: { label: 'Gentle monthly: days 0, 7, 14', days: [0, 7, 14] },
+    tax: { label: 'Tax season deadline: days 0, 2, 4, 6, plus the day before the due date', days: [0, 2, 4, 6] },
+    custom: { label: 'Custom days (type them below)', days: null },
+  },
+
+  // Branding: accent colours offered as swatches on the Settings page.
+  // A custom hex value is accepted too (validated server-side).
+  DEFAULT_ACCENT: '#2f5cff',
+  ACCENT_PRESETS: [
+    '#2f5cff', '#0e7a5f', '#7c3aed', '#c2410c',
+    '#b42318', '#0f766e', '#b45309', '#111827',
+  ],
+
   // How often the in-app worker wakes up to process due reminders and
   // monthly recurrences. Override with REMINDER_INTERVAL_MS.
   REMINDER_INTERVAL_MS: (() => {
