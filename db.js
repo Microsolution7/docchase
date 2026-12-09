@@ -79,11 +79,14 @@ async function neonQueryAll(sql, args = []) {
 const ID_TABLES = new Set([
   'users',
   'clients',
+  'client_notes',
+  'client_events',
   'templates',
   'template_items',
   'requests',
   'request_items',
   'uploads',
+  'signatures',
   'reminders',
   'payments_log',
   'user_integrations',
@@ -167,6 +170,32 @@ const SCHEMA_STATEMENTS = [
     name       TEXT NOT NULL,
     email      TEXT,
     whatsapp   TEXT,
+    status     TEXT NOT NULL DEFAULT 'active',
+    preferred_channel TEXT NOT NULL DEFAULT 'email',
+    tags       TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  // Bookkeeper-only notes about a client (CRM). Never shown to the
+  // client; deleted with the client record.
+  `CREATE TABLE IF NOT EXISTS client_notes (
+    id         ${ID},
+    client_id  ${REF} NOT NULL REFERENCES clients(id),
+    user_id    ${REF} NOT NULL REFERENCES users(id),
+    body       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  // Timeline entries for the two client-activity events that leave no
+  // other timestamped trace: item accept and item send-back. Every
+  // other timeline line is derived from the rows that already exist
+  // (requests, uploads, answers, signatures, reminders).
+  `CREATE TABLE IF NOT EXISTS client_events (
+    id         ${ID},
+    user_id    ${REF} NOT NULL REFERENCES users(id),
+    client_id  ${REF} NOT NULL REFERENCES clients(id),
+    request_id ${REF} REFERENCES requests(id),
+    kind       TEXT NOT NULL,
+    text       TEXT NOT NULL,
     created_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS templates (
@@ -182,6 +211,7 @@ const SCHEMA_STATEMENTS = [
     label       TEXT NOT NULL,
     item_type   TEXT NOT NULL DEFAULT 'file',
     answer_kind TEXT,
+    document_text TEXT,
     position    INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE TABLE IF NOT EXISTS requests (
@@ -207,10 +237,31 @@ const SCHEMA_STATEMENTS = [
     item_type   TEXT NOT NULL DEFAULT 'file',
     answer_kind TEXT,
     answer      TEXT,
+    answered_at TEXT,
+    document_text TEXT,
     position    INTEGER NOT NULL DEFAULT 0,
     status      TEXT NOT NULL DEFAULT 'pending',
     review_note TEXT,
     created_at  TEXT NOT NULL
+  )`,
+  // One row per completed e-signature (lite). The signature drawing is
+  // stored through the storage layer exactly like an upload (disk or
+  // Blob), and the row keeps the audit facts: who signed, when, from
+  // which IP, and the exact document text that was shown and signed.
+  // Sending the item back deletes the row (and its bytes), so a live
+  // row always means "currently signed".
+  `CREATE TABLE IF NOT EXISTS signatures (
+    id            ${ID},
+    request_id    ${REF} NOT NULL REFERENCES requests(id),
+    item_id       ${REF} NOT NULL REFERENCES request_items(id),
+    signer_name   TEXT NOT NULL,
+    signed_at     TEXT NOT NULL,
+    ip_address    TEXT,
+    document_text TEXT,
+    image_rel_path      TEXT,
+    image_blob_url      TEXT,
+    image_blob_pathname TEXT,
+    created_at    TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS uploads (
     id            ${ID},
@@ -281,6 +332,10 @@ async function ensureSchema() {
 //     reminder schedules and due dates.
 //   - users logo + accent_color: client-page branding.
 //   - uploads.export_status / export_detail: Google Drive auto-export.
+//   - clients.status / preferred_channel / tags, client_notes and
+//     client_events tables: the CRM layer on the client list.
+//   - item document_text + request_items.answered_at, signatures
+//     table: e-signature lite items.
 const UPGRADE_COLUMNS = [
   ['uploads', 'blob_url', 'TEXT'],
   ['uploads', 'blob_pathname', 'TEXT'],
@@ -288,9 +343,15 @@ const UPGRADE_COLUMNS = [
   ['uploads', 'export_detail', 'TEXT'],
   ['template_items', 'item_type', "TEXT NOT NULL DEFAULT 'file'"],
   ['template_items', 'answer_kind', 'TEXT'],
+  ['template_items', 'document_text', 'TEXT'],
   ['request_items', 'item_type', "TEXT NOT NULL DEFAULT 'file'"],
   ['request_items', 'answer_kind', 'TEXT'],
   ['request_items', 'answer', 'TEXT'],
+  ['request_items', 'answered_at', 'TEXT'],
+  ['request_items', 'document_text', 'TEXT'],
+  ['clients', 'status', "TEXT NOT NULL DEFAULT 'active'"],
+  ['clients', 'preferred_channel', "TEXT NOT NULL DEFAULT 'email'"],
+  ['clients', 'tags', 'TEXT'],
   ['requests', 'due_date', 'TEXT'],
   ['requests', 'reminder_days', 'TEXT'],
   ['requests', 'reminder_preset', 'TEXT'],
@@ -328,9 +389,41 @@ async function ensureUpgradeColumns() {
 
 // Built-in items are written compactly: a plain string is a file-upload
 // item; an object { q: 'label', kind: 'short' | 'long' } is a
-// question-and-answer item the client types an answer to.
+// question-and-answer item the client types an answer to; an object
+// { s: 'label', doc: 'text' } is an e-signature item carrying the
+// document text the client signs.
 const F = (label) => ({ label, itemType: 'file', answerKind: null });
 const Q = (label, kind = 'short') => ({ label, itemType: 'question', answerKind: kind });
+const S = (label, doc) => ({ label, itemType: 'signature', answerKind: null, docText: doc || null });
+
+// Generic text used for a signature item when neither the template nor
+// the bookkeeper (at request creation) supplied a document. Plain and
+// honest: it asks for agreement, it does not pretend to be a contract
+// drafted by a lawyer.
+const SIGNATURE_DEFAULT_TEXT = [
+  'Agreement',
+  '',
+  'By signing below, [Client Name] confirms agreement with [Firm Name] for the services described in this document request, and understands that documents and information provided will be relied on to carry out that work.',
+  '',
+  'Signed electronically by [Client Name].',
+].join('\n');
+
+// Default engagement letter for the onboarding pack. [Firm Name] and
+// [Client Name] are replaced with the real names when a request is
+// created, and the bookkeeper can edit the text on the create form.
+const ENGAGEMENT_LETTER_TEXT = [
+  'Engagement Letter',
+  '',
+  'This letter confirms that [Client Name] engages [Firm Name] to provide bookkeeping services. These may include monthly bookkeeping, payroll support and related reporting, as agreed between us from time to time.',
+  '',
+  '[Firm Name] will rely on the documents and information provided by [Client Name] and is not responsible for verifying their accuracy. [Client Name] agrees to provide documents promptly when asked, so the work can be completed on time.',
+  '',
+  'Fees and payment terms are as agreed in writing between us. Either of us may end this engagement by giving written notice.',
+  '',
+  'By signing below, [Client Name] agrees to these terms.',
+  '',
+  'Signed electronically by [Client Name].',
+].join('\n');
 
 const BUILTIN_TEMPLATES = [
   {
@@ -346,7 +439,7 @@ const BUILTIN_TEMPLATES = [
     items: [
       F('Photo ID'),
       Q('Legal business name (exactly as registered)'),
-      F('Signed engagement letter'),
+      S('Engagement letter', ENGAGEMENT_LETTER_TEXT),
       Q('Previous accountant or bookkeeper (name and contact, or "none")', 'long'),
       Q('Bank details for refunds and payments', 'long'),
       F('Business registration or incorporation document'),
@@ -440,10 +533,44 @@ async function seedBuiltins() {
     let pos = 0;
     for (const item of tpl.items) {
       await execute(
-        'INSERT INTO template_items (template_id, label, item_type, answer_kind, position) VALUES (?, ?, ?, ?, ?)',
-        [info.lastInsertRowid, item.label, item.itemType, item.answerKind, pos++]
+        'INSERT INTO template_items (template_id, label, item_type, answer_kind, document_text, position) VALUES (?, ?, ?, ?, ?, ?)',
+        [info.lastInsertRowid, item.label, item.itemType, item.answerKind, item.docText || null, pos++]
       );
     }
+  }
+  await migrateOnboardingSignature();
+}
+
+// Databases seeded before e-signature existed hold the onboarding
+// pack's engagement letter as a plain file item ("Signed engagement
+// letter"). Convert that one item in place to the signature item so
+// existing installs get the new behaviour without reseeding (which
+// would duplicate the pack). No-op once converted.
+async function migrateOnboardingSignature() {
+  const tpl = await queryOne(
+    "SELECT * FROM templates WHERE is_builtin = 1 AND name = 'New Client Onboarding Pack'"
+  );
+  if (!tpl) return;
+  const items = await listTemplateItems(tpl.id);
+  const sig = items.find((i) => i.item_type === 'signature');
+  if (sig) {
+    if (!sig.document_text) {
+      await execute('UPDATE template_items SET document_text = ? WHERE id = ?', [
+        ENGAGEMENT_LETTER_TEXT,
+        sig.id,
+      ]);
+    }
+    return;
+  }
+  const fileItem = items.find(
+    (i) => i.item_type === 'file' && /engagement letter/i.test(i.label)
+  );
+  if (fileItem) {
+    await execute(
+      `UPDATE template_items SET label = 'Engagement letter', item_type = 'signature',
+         answer_kind = NULL, document_text = ? WHERE id = ?`,
+      [ENGAGEMENT_LETTER_TEXT, fileItem.id]
+    );
   }
 }
 
@@ -583,11 +710,160 @@ async function countClientsByUser(userId) {
 }
 
 async function deleteClient(id, userId) {
+  await execute('DELETE FROM client_notes WHERE client_id = ?', [id]);
   await execute('DELETE FROM clients WHERE id = ? AND user_id = ?', [id, userId]);
 }
 
+// --- CRM: client record, tags, notes, timeline -----------------------------
+
+// Tags are stored as a JSON array of strings on the client row.
+function parseTags(raw) {
+  try {
+    const parsed = JSON.parse(raw || '');
+    if (Array.isArray(parsed)) {
+      return [...new Set(parsed.map((t) => String(t).trim()).filter(Boolean))];
+    }
+  } catch {
+    // fall through: a corrupt value reads as no tags
+  }
+  return [];
+}
+
+// Full client-record update from the detail page: contact fields,
+// lifecycle status, preferred channel and tags in one write.
+async function updateClient(id, userId, { name, email, whatsapp, status, preferredChannel, tags }) {
+  const cleanStatus = ['active', 'paused', 'archived'].includes(status) ? status : 'active';
+  const cleanChannel = preferredChannel === 'whatsapp' ? 'whatsapp' : 'email';
+  await execute(
+    `UPDATE clients SET name = ?, email = ?, whatsapp = ?, status = ?,
+       preferred_channel = ?, tags = ? WHERE id = ? AND user_id = ?`,
+    [
+      name,
+      email || null,
+      whatsapp || null,
+      cleanStatus,
+      cleanChannel,
+      JSON.stringify(parseTags(JSON.stringify(tags || []))),
+      id,
+      userId,
+    ]
+  );
+}
+
+async function insertClientNote(clientId, userId, body) {
+  const ts = now();
+  const info = await execute(
+    'INSERT INTO client_notes (client_id, user_id, body, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+    [clientId, userId, body, ts, ts]
+  );
+  return info.lastInsertRowid;
+}
+
+async function listClientNotes(clientId) {
+  return queryAll('SELECT * FROM client_notes WHERE client_id = ? ORDER BY created_at DESC, id DESC', [
+    clientId,
+  ]);
+}
+
+async function findClientNote(id) {
+  return queryOne('SELECT * FROM client_notes WHERE id = ?', [id]);
+}
+
+async function updateClientNote(id, userId, body) {
+  await execute('UPDATE client_notes SET body = ?, updated_at = ? WHERE id = ? AND user_id = ?', [
+    body,
+    now(),
+    id,
+    userId,
+  ]);
+}
+
+async function deleteClientNote(id, userId) {
+  await execute('DELETE FROM client_notes WHERE id = ? AND user_id = ?', [id, userId]);
+}
+
+// Timeline entries for accept / send-back (the only client activity
+// that leaves no other timestamped row).
+async function insertClientEvent({ userId, clientId, requestId = null, kind, text }) {
+  await execute(
+    'INSERT INTO client_events (user_id, client_id, request_id, kind, text, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    [userId, clientId, requestId, kind, text, now()]
+  );
+}
+
+// The client activity timeline, newest first, assembled from the rows
+// the product already keeps: requests created/completed, uploads,
+// typed answers (answered_at), signatures, processed reminders, and
+// the accept/send-back events logged above. Each entry is
+// { at: ISO string, text: plain line }.
+async function buildClientTimeline(clientId) {
+  const events = [];
+  const requests = await queryAll('SELECT * FROM requests WHERE client_id = ?', [clientId]);
+  for (const r of requests) {
+    events.push({ at: r.created_at, text: `Request created: "${r.title}"` });
+    if (r.completed_at) {
+      events.push({ at: r.completed_at, text: `Request completed: "${r.title}"` });
+    }
+  }
+  if (requests.length) {
+    const ids = requests.map((r) => r.id);
+    const ph = ids.map(() => '?').join(',');
+    const uploads = await queryAll(
+      `SELECT u.uploaded_at AS at, u.original_name AS fname, i.label AS item_label, r.title AS request_title
+         FROM uploads u
+         JOIN request_items i ON i.id = u.item_id
+         JOIN requests r ON r.id = u.request_id
+        WHERE u.request_id IN (${ph})`,
+      ids
+    );
+    for (const u of uploads) {
+      events.push({ at: u.at, text: `Uploaded ${u.fname} for "${u.item_label}" (${u.request_title})` });
+    }
+    const answered = await queryAll(
+      `SELECT i.answered_at AS at, i.label AS item_label, r.title AS request_title
+         FROM request_items i JOIN requests r ON r.id = i.request_id
+        WHERE i.request_id IN (${ph}) AND i.answered_at IS NOT NULL`,
+      ids
+    );
+    for (const a of answered) {
+      events.push({ at: a.at, text: `Answered "${a.item_label}" (${a.request_title})` });
+    }
+    const sigs = await queryAll(
+      `SELECT s.signed_at AS at, s.signer_name AS signer, i.label AS item_label, r.title AS request_title
+         FROM signatures s
+         JOIN request_items i ON i.id = s.item_id
+         JOIN requests r ON r.id = s.request_id
+        WHERE s.request_id IN (${ph})`,
+      ids
+    );
+    for (const s of sigs) {
+      events.push({ at: s.at, text: `Signed "${s.item_label}" by ${s.signer} (${s.request_title})` });
+    }
+    const rems = await queryAll(
+      `SELECT rem.processed_at AS at, rem.channel AS channel, rem.step AS step, r.title AS request_title
+         FROM reminders rem JOIN requests r ON r.id = rem.request_id
+        WHERE rem.request_id IN (${ph}) AND rem.status = 'sent' AND rem.processed_at IS NOT NULL`,
+      ids
+    );
+    for (const rem of rems) {
+      events.push({
+        at: rem.at,
+        text: `Reminder sent by ${rem.channel} (day ${rem.step}) for "${rem.request_title}"`,
+      });
+    }
+    const logged = await queryAll(
+      `SELECT created_at AS at, text FROM client_events WHERE request_id IN (${ph})`,
+      ids
+    );
+    for (const e of logged) events.push({ at: e.at, text: e.text });
+  }
+  events.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  return events;
+}
+
 // --- templates ---
-// items: [{ label, itemType: 'file' | 'question', answerKind: 'short' | 'long' | null }]
+// items: [{ label, itemType: 'file' | 'question' | 'signature',
+//           answerKind: 'short' | 'long' | null, docText }]
 async function insertTemplate(userId, name, items) {
   const info = await execute(
     'INSERT INTO templates (user_id, name, is_builtin, created_at) VALUES (?, ?, 0, ?)',
@@ -597,8 +873,8 @@ async function insertTemplate(userId, name, items) {
   let pos = 0;
   for (const item of items) {
     await execute(
-      'INSERT INTO template_items (template_id, label, item_type, answer_kind, position) VALUES (?, ?, ?, ?, ?)',
-      [templateId, item.label, item.itemType || 'file', item.answerKind || null, pos++]
+      'INSERT INTO template_items (template_id, label, item_type, answer_kind, document_text, position) VALUES (?, ?, ?, ?, ?, ?)',
+      [templateId, item.label, item.itemType || 'file', item.answerKind || null, item.docText || null, pos++]
     );
   }
   return templateId;
@@ -672,13 +948,14 @@ async function insertRequestItem(requestId, item, position) {
       ? { label: item, itemType: 'file', answerKind: null }
       : item;
   const info = await execute(
-    `INSERT INTO request_items (request_id, label, item_type, answer_kind, position, status, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO request_items (request_id, label, item_type, answer_kind, document_text, position, status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       requestId,
       normalized.label,
       normalized.itemType || 'file',
       normalized.answerKind || null,
+      normalized.docText || null,
       position,
       'pending',
       now(),
@@ -725,31 +1002,44 @@ async function updateItemStatus(itemId, status, reviewNote) {
     reviewNote,
     itemId,
   ]);
-  // Sending a question item back clears the typed answer, so the item
-  // is genuinely unanswered again and the client re-answers from
-  // scratch (file items never carry an answer, so this is a no-op for
-  // them).
+  // Sending an item back clears what the client supplied for it, so
+  // the item is genuinely outstanding again: the typed answer for a
+  // question item (file items never carry an answer, so this is a
+  // no-op for them). Signature items are cleared by deleting their
+  // signature row, which the review handler does before calling this.
   if (status === 'sent_back') {
-    await execute('UPDATE request_items SET answer = NULL WHERE id = ?', [itemId]);
+    await execute('UPDATE request_items SET answer = NULL, answered_at = NULL WHERE id = ?', [itemId]);
   }
 }
 
 // Record the client's typed answer to a question item.
 async function answerItem(itemId, answer) {
   await execute(
-    `UPDATE request_items SET answer = ?, status = 'answered', review_note = NULL
+    `UPDATE request_items SET answer = ?, answered_at = ?, status = 'answered', review_note = NULL
       WHERE id = ?`,
-    [answer, itemId]
+    [answer, now(), itemId]
+  );
+}
+
+// Mark a signature item as signed (its signature row holds the facts).
+async function markItemSigned(itemId) {
+  await execute(
+    `UPDATE request_items SET status = 'signed', review_note = NULL WHERE id = ?`,
+    [itemId]
   );
 }
 
 // Is this checklist item satisfied? File items need a live upload
 // ('uploaded' or 'accepted'); question items need a typed answer
-// ('answered' or 'accepted'). One rule, used by status refresh, the
-// dashboard, and the client page progress.
+// ('answered' or 'accepted'); signature items need a completed
+// signature ('signed' or 'accepted'). One rule, used by status
+// refresh, the dashboard, and the client page progress.
 function itemSatisfied(item) {
   if (item.item_type === 'question') {
     return item.status === 'answered' || item.status === 'accepted';
+  }
+  if (item.item_type === 'signature') {
+    return item.status === 'signed' || item.status === 'accepted';
   }
   return item.status === 'uploaded' || item.status === 'accepted';
 }
@@ -790,8 +1080,60 @@ async function clearNextRun(requestId) {
 async function deleteRequest(id, userId) {
   await execute('DELETE FROM reminders WHERE request_id = ?', [id]);
   await execute('DELETE FROM uploads WHERE request_id = ?', [id]);
+  await execute('DELETE FROM signatures WHERE request_id = ?', [id]);
+  await execute('DELETE FROM client_events WHERE request_id = ?', [id]);
   await execute('DELETE FROM request_items WHERE request_id = ?', [id]);
   await execute('DELETE FROM requests WHERE id = ? AND user_id = ?', [id, userId]);
+}
+
+// --- signatures -------------------------------------------------------------
+// The signature image is stored through the storage layer like an
+// upload, so the record carries the same disk/blob field pair (under
+// image_* names).
+async function insertSignature({
+  requestId,
+  itemId,
+  signerName,
+  signedAt,
+  ipAddress,
+  documentText,
+  relPath,
+  blobUrl = null,
+  blobPathname = null,
+}) {
+  const info = await execute(
+    `INSERT INTO signatures
+       (request_id, item_id, signer_name, signed_at, ip_address, document_text,
+        image_rel_path, image_blob_url, image_blob_pathname, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      requestId,
+      itemId,
+      signerName,
+      signedAt,
+      ipAddress || null,
+      documentText || null,
+      relPath,
+      blobUrl,
+      blobPathname,
+      now(),
+    ]
+  );
+  return info.lastInsertRowid;
+}
+
+async function findSignatureByItem(itemId) {
+  return queryOne('SELECT * FROM signatures WHERE item_id = ?', [itemId]);
+}
+
+async function listSignaturesByRequest(requestId) {
+  return queryAll('SELECT * FROM signatures WHERE request_id = ? ORDER BY signed_at ASC', [
+    requestId,
+  ]);
+}
+
+async function deleteSignatureByItem(itemId) {
+  await execute('DELETE FROM signatures WHERE item_id = ?', [itemId]);
 }
 
 // --- uploads ---
@@ -953,6 +1295,18 @@ module.exports = {
   findClientById,
   countClientsByUser,
   deleteClient,
+  // CRM
+  parseTags,
+  updateClient,
+  insertClientNote,
+  listClientNotes,
+  findClientNote,
+  updateClientNote,
+  deleteClientNote,
+  insertClientEvent,
+  buildClientTimeline,
+  SIGNATURE_DEFAULT_TEXT,
+  ENGAGEMENT_LETTER_TEXT,
   // templates
   insertTemplate,
   listTemplatesForUser,
@@ -970,6 +1324,7 @@ module.exports = {
   findItemById,
   updateItemStatus,
   answerItem,
+  markItemSigned,
   itemSatisfied,
   refreshRequestStatus,
   listDueRecurring,
@@ -981,6 +1336,11 @@ module.exports = {
   listUploadsByItem,
   findUploadById,
   updateUploadExport,
+  // signatures
+  insertSignature,
+  findSignatureByItem,
+  listSignaturesByRequest,
+  deleteSignatureByItem,
   // reminders
   insertReminder,
   listRemindersByRequest,

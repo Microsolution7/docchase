@@ -23,6 +23,22 @@ function fmtDate(iso) {
   });
 }
 
+function fmtDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC',
+  })}, ${d.toLocaleTimeString('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZone: 'UTC',
+  })} UTC`;
+}
+
 // 'YYYY-MM-DD' (a request due date) -> 'Jan 31, 2027'.
 function fmtDueDate(dueDate) {
   if (!dueDate) return '';
@@ -85,6 +101,29 @@ const CSS = `
   .chip.answered { background:#eef4ff; color:var(--accent-dark); }
   .chip.accepted { background:#ecfdf3; color:var(--ok); }
   .chip.sent_back { background:#fef3f2; color:var(--bad); }
+  .chip.signed { background:#eef4ff; color:var(--accent-dark); }
+  .chip.active { background:#ecfdf3; color:var(--ok); }
+  .chip.paused { background:#fffaeb; color:var(--warn); }
+  .chip.archived { background:#eceef5; color:var(--muted); }
+  .tag { display:inline-block; padding:2px 10px; border-radius:999px; font-size:12.5px; font-weight:600;
+    background:#eef4ff; color:var(--accent-dark); margin:0 4px 4px 0; }
+  .tag form { display:inline; }
+  .tag button { background:none; border:0; color:inherit; cursor:pointer; font-size:12.5px; padding:0 0 0 4px; }
+  .docbox { background:#f7f8fc; border:1px solid var(--line); border-radius:8px; padding:14px 16px;
+    white-space:pre-wrap; max-height:320px; overflow:auto; font-size:14.5px; }
+  .sigpad { border:1.5px dashed var(--muted); border-radius:8px; background:#fff; width:100%;
+    height:170px; touch-action:none; cursor:crosshair; display:block; }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin:14px 0; }
+  .stat { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+  .stat .n { font-size:24px; font-weight:800; }
+  .stat .l { color:var(--muted); font-size:13.5px; }
+  .timeline { list-style:none; margin:0; padding:0; }
+  .timeline li { padding:8px 0; border-bottom:1px solid var(--line); }
+  .timeline li:last-child { border-bottom:0; }
+  .timeline .when { color:var(--muted); font-size:13px; margin-right:8px; white-space:nowrap; }
+  .filterbar { display:flex; gap:10px; flex-wrap:wrap; align-items:end; }
+  .filterbar .f { flex:1 1 160px; }
+  .filterbar label { margin-top:0; }
   .answerbox { background:#f7f8fc; border:1px solid var(--line); border-radius:8px; padding:10px 12px; white-space:pre-wrap; }
   .swatches { display:flex; gap:8px; flex-wrap:wrap; margin:6px 0 4px; }
   .swatch { width:30px; height:30px; border-radius:8px; border:2px solid transparent; cursor:pointer; padding:0; }
@@ -265,12 +304,16 @@ function signupPage(error) {
 
 // --- dashboard ---------------------------------------------------------------
 
-// An item counts as done when a file item has a live upload or a
-// question item has a typed answer (accepted counts for both). Mirrors
-// db.itemSatisfied; views stay free of a db import.
+// An item counts as done when a file item has a live upload, a
+// question item has a typed answer, or a signature item is signed
+// (accepted counts for all three). Mirrors db.itemSatisfied; views
+// stay free of a db import.
 function itemDone(item) {
   return (
-    item.status === 'uploaded' || item.status === 'accepted' || item.status === 'answered'
+    item.status === 'uploaded' ||
+    item.status === 'accepted' ||
+    item.status === 'answered' ||
+    item.status === 'signed'
   );
 }
 
@@ -324,34 +367,67 @@ function dashboardPage({ user, rows, filter }) {
 
 // --- clients -----------------------------------------------------------------
 
-function clientsPage({ user, clients, error, notice }) {
-  const rows = clients
-    .map(
-      (c) => `<tr>
-        <td><strong>${esc(c.name)}</strong></td>
-        <td>${esc(c.email || '')}</td>
-        <td>${esc(c.whatsapp || '')}</td>
+function tagChips(tags) {
+  return (tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join('');
+}
+
+// rows: [{ client, tags, openCount, lastActivity }] already filtered
+// by the handler (search / status / tag / archived toggle).
+function clientsPage({ user, rows, error, notice, filters, allTags, totalCount }) {
+  const f = filters || { q: '', status: 'all', tag: '', showArchived: false };
+  const tableRows = rows
+    .map(({ client: c, tags, openCount, lastActivity }) => `<tr>
+        <td><a href="/clients/${c.id}"><strong>${esc(c.name)}</strong></a><br>${tagChips(tags)}</td>
+        <td><span class="chip ${esc(c.status || 'active')}">${esc(c.status || 'active')}</span></td>
+        <td>${esc(c.email || '')}${c.email && c.whatsapp ? '<br>' : ''}${esc(c.whatsapp || '')}</td>
+        <td>${openCount} open</td>
+        <td class="muted">${lastActivity ? fmtDate(lastActivity) : 'No activity yet'}</td>
         <td>
+          <a class="btn small secondary" href="/clients/${c.id}">Open</a>
           <a class="btn small secondary" href="/requests/new?client_id=${c.id}">New request</a>
-          <form class="inline" method="post" action="/clients/${c.id}/delete" onsubmit="return confirm('Delete this client? Their requests stay, but the client record is removed.')">
-            <button class="btn small danger" type="submit">Delete</button>
-          </form>
         </td>
-      </tr>`
+      </tr>`)
+    .join('');
+  const statusOptions = ['all', 'active', 'paused', 'archived']
+    .map(
+      (s) =>
+        `<option value="${s}" ${f.status === s ? 'selected' : ''}>${s === 'all' ? 'All statuses' : s[0].toUpperCase() + s.slice(1)}</option>`
     )
     .join('');
-  const atLimit = user.plan !== 'pro' && clients.length >= config.FREE_CLIENT_LIMIT;
+  const tagOptions = ['<option value="">All tags</option>']
+    .concat(
+      (allTags || []).map(
+        (t) => `<option value="${esc(t)}" ${f.tag === t ? 'selected' : ''}>${esc(t)}</option>`
+      )
+    )
+    .join('');
+  const atLimit = user.plan !== 'pro' && totalCount >= config.FREE_CLIENT_LIMIT;
   const body = `
   <h1>Clients</h1>
   ${error ? `<div class="error">${esc(error)}</div>` : ''}
   ${notice ? `<div class="notice">${esc(notice)}</div>` : ''}
   <div class="card">
+    <form method="get" action="/clients" class="filterbar">
+      <div class="f"><label for="q">Search</label>
+        <input type="text" id="q" name="q" value="${esc(f.q)}" placeholder="Name or email"></div>
+      <div class="f"><label for="status">Status</label>
+        <select id="status" name="status">${statusOptions}</select></div>
+      <div class="f"><label for="tag">Tag</label>
+        <select id="tag" name="tag">${tagOptions}</select></div>
+      <div class="f" style="flex:0 1 auto"><label style="font-weight:400">
+        <input type="checkbox" name="show_archived" value="1" style="width:auto" ${f.showArchived ? 'checked' : ''}>
+        Show archived</label></div>
+      <div style="flex:0 1 auto"><button class="btn small" type="submit">Filter</button>
+        <a class="btn small secondary" href="/clients">Reset</a></div>
+    </form>
+  </div>
+  <div class="card">
     ${
-      clients.length
-        ? `<table><tr><th>Name</th><th>Email</th><th>WhatsApp</th><th></th></tr>${rows}</table>`
-        : '<p>No clients yet. Add your first client below.</p>'
+      rows.length
+        ? `<table><tr><th>Client</th><th>Status</th><th>Contact</th><th>Requests</th><th>Last activity</th><th></th></tr>${tableRows}</table>`
+        : '<p>No clients match. Add a client below, or clear the filters.</p>'
     }
-    <p class="muted">${clients.length} client(s)${user.plan !== 'pro' ? ` on the Free plan (limit ${config.FREE_CLIENT_LIMIT}). <a href="/billing">Upgrade to Pro</a> for unlimited clients.` : ''}</p>
+    <p class="muted">${totalCount} client(s)${user.plan !== 'pro' ? ` on the Free plan (limit ${config.FREE_CLIENT_LIMIT}). <a href="/billing">Upgrade to Pro</a> for unlimited clients.` : ''}</p>
   </div>
   <div class="card">
     <h2>Add a client</h2>
@@ -372,6 +448,115 @@ function clientsPage({ user, clients, error, notice }) {
   return layout({ title: 'Clients', user, body });
 }
 
+// The CRM client detail page: contact card, tags, internal notes,
+// stats strip and the activity timeline. Notes are bookkeeper-only;
+// nothing on this page is ever shown to the client.
+function clientDetailPage({ user, client, tags, notes, timeline, stats, notice }) {
+  const statusOptions = ['active', 'paused', 'archived']
+    .map(
+      (s) =>
+        `<option value="${s}" ${client.status === s ? 'selected' : ''}>${s[0].toUpperCase() + s.slice(1)}</option>`
+    )
+    .join('');
+  const channelOptions = [
+    ['email', 'Email'],
+    ['whatsapp', 'WhatsApp'],
+  ]
+    .map(
+      ([v, label]) =>
+        `<option value="${v}" ${client.preferred_channel === v ? 'selected' : ''}>${label}</option>`
+    )
+    .join('');
+  const tagRow = (tags || [])
+    .map(
+      (t) => `<span class="tag">${esc(t)}<form method="post" action="/clients/${client.id}/tags/remove">
+        <input type="hidden" name="tag" value="${esc(t)}">
+        <button type="submit" title="Remove tag" aria-label="Remove tag ${esc(t)}">&times;</button></form></span>`
+    )
+    .join('');
+  const noteCards = (notes || [])
+    .map(
+      (n) => `<div class="card" style="margin:10px 0">
+        <div style="white-space:pre-wrap">${esc(n.body)}</div>
+        <p class="muted" style="margin:8px 0 0">Added ${fmtDateTime(n.created_at)}${
+          n.updated_at && n.updated_at !== n.created_at ? ` · edited ${fmtDateTime(n.updated_at)}` : ''
+        }</p>
+        <details style="margin-top:8px">
+          <summary>Edit note</summary>
+          <form method="post" action="/clients/${client.id}/notes/${n.id}/edit">
+            <textarea name="body" required>${esc(n.body)}</textarea>
+            <p style="margin-top:8px"><button class="btn small" type="submit">Save note</button></p>
+          </form>
+        </details>
+        <form method="post" action="/clients/${client.id}/notes/${n.id}/delete" onsubmit="return confirm('Delete this note?')" style="margin-top:6px">
+          <button class="btn small danger" type="submit">Delete note</button>
+        </form>
+      </div>`
+    )
+    .join('');
+  const timelineRows = (timeline || [])
+    .map(
+      (e) => `<li><span class="when">${fmtDate(e.at)}</span>${esc(e.text)}</li>`
+    )
+    .join('');
+  const body = `
+  <p><a href="/clients">&larr; All clients</a></p>
+  <h1>${esc(client.name)}</h1>
+  <p><span class="chip ${esc(client.status || 'active')}">${esc(client.status || 'active')}</span> ${tagChips(tags)}</p>
+  ${notice ? `<div class="notice">${esc(notice)}</div>` : ''}
+  <div class="stats">
+    <div class="stat"><div class="n">${stats.total}</div><div class="l">Total requests</div></div>
+    <div class="stat"><div class="n">${stats.completed}</div><div class="l">Completed</div></div>
+    <div class="stat"><div class="n">${stats.open}</div><div class="l">Currently open</div></div>
+    <div class="stat"><div class="n" style="font-size:17px;padding-top:6px">${stats.lastActivity ? fmtDate(stats.lastActivity) : 'None yet'}</div><div class="l">Last activity</div></div>
+  </div>
+  <p><a class="btn small" href="/requests/new?client_id=${client.id}">+ New request for this client</a></p>
+  <div class="card">
+    <h2 style="margin-top:0">Contact and record</h2>
+    <form method="post" action="/clients/${client.id}/update">
+      <label for="name">Client name</label>
+      <input type="text" id="name" name="name" required value="${esc(client.name)}">
+      <label for="email">Email (for reminders)</label>
+      <input type="email" id="email" name="email" value="${esc(client.email || '')}">
+      <label for="whatsapp">WhatsApp number (with country code, for reminders)</label>
+      <input type="tel" id="whatsapp" name="whatsapp" value="${esc(client.whatsapp || '')}" placeholder="+1 555 123 4567">
+      <label for="preferred_channel">Preferred contact channel</label>
+      <select id="preferred_channel" name="preferred_channel">${channelOptions}</select>
+      <label for="status">Status</label>
+      <select id="status" name="status">${statusOptions}</select>
+      <p style="margin-top:16px"><button class="btn" type="submit">Save changes</button></p>
+    </form>
+    <form method="post" action="/clients/${client.id}/delete" onsubmit="return confirm('Delete this client? Their requests stay, but the client record and its notes are removed.')" style="margin-top:10px">
+      <button class="btn small danger" type="submit">Delete client</button>
+    </form>
+  </div>
+  <div class="card">
+    <h2 style="margin-top:0">Tags</h2>
+    <p>${tagRow || '<span class="muted">No tags yet.</span>'}</p>
+    <form method="post" action="/clients/${client.id}/tags/add" class="inline">
+      <input type="text" name="tag" placeholder="e.g. VIP, slow payer, monthly" required style="max-width:280px">
+      <button class="btn small secondary" type="submit">Add tag</button>
+    </form>
+  </div>
+  <div class="card">
+    <h2 style="margin-top:0">Notes (private, never shown to the client)</h2>
+    <form method="post" action="/clients/${client.id}/notes">
+      <textarea name="body" required placeholder="e.g. Prefers WhatsApp after 5pm. Chased twice about March receipts."></textarea>
+      <p style="margin-top:8px"><button class="btn small" type="submit">Add note</button></p>
+    </form>
+    ${noteCards}
+  </div>
+  <div class="card">
+    <h2 style="margin-top:0">Activity</h2>
+    ${
+      timeline && timeline.length
+        ? `<ul class="timeline">${timelineRows}</ul>`
+        : '<p class="muted">No activity yet. Create a request for this client and everything that happens will show here.</p>'
+    }
+  </div>`;
+  return layout({ title: client.name, user, body });
+}
+
 // --- templates ---------------------------------------------------------------
 
 function templatesPage({ user, templates }) {
@@ -383,7 +568,9 @@ function templatesPage({ user, templates }) {
             `<li>${esc(i.label)}${
               i.item_type === 'question'
                 ? ` <span class="muted">(question${i.answer_kind === 'long' ? ', long answer' : ''})</span>`
-                : ''
+                : i.item_type === 'signature'
+                  ? ' <span class="muted">(e-signature)</span>'
+                  : ''
             }</li>`
         )
         .join('');
@@ -408,10 +595,12 @@ function templatesPage({ user, templates }) {
       <label for="name">Template name</label>
       <input type="text" id="name" name="name" required placeholder="e.g. New client onboarding">
       <label for="items">Items, one per line</label>
-      <textarea id="items" name="items" required placeholder="Bank statements&#10;Receipts&#10;Q: What is your VAT number?&#10;QL: Anything else we should know?"></textarea>
+      <textarea id="items" name="items" required placeholder="Bank statements&#10;Receipts&#10;Q: What is your VAT number?&#10;QL: Anything else we should know?&#10;S: Engagement letter"></textarea>
       <p class="muted">Plain lines are documents the client uploads. Start a line with
       <strong>Q:</strong> for a question with a short typed answer, or <strong>QL:</strong> for a
-      question with a long answer box.</p>
+      question with a long answer box. Start a line with <strong>S:</strong> for a document the
+      client signs electronically (for example an engagement letter); when you use the template
+      you can write or edit the document text before the request is sent.</p>
       <p style="margin-top:16px"><button class="btn" type="submit">Save template</button></p>
     </form>
   </div>`;
@@ -420,11 +609,11 @@ function templatesPage({ user, templates }) {
 
 // --- requests ----------------------------------------------------------------
 
-function newRequestPage({ user, clients, templates, preselect, error }) {
+function newRequestPage({ user, clients, templates, preselect, error, sigDocs }) {
   const clientOptions = clients
     .map(
       (c) =>
-        `<option value="${c.id}" ${preselect.clientId === c.id ? 'selected' : ''}>${esc(c.name)}</option>`
+        `<option value="${c.id}" ${preselect.clientId === c.id ? 'selected' : ''}>${esc(c.name)}${c.status && c.status !== 'active' ? ` (${esc(c.status)})` : ''}</option>`
     )
     .join('');
   const templateOptions = templates
@@ -436,6 +625,10 @@ function newRequestPage({ user, clients, templates, preselect, error }) {
   const presetOptions = Object.entries(config.REMINDER_PRESETS)
     .map(([key, preset]) => `<option value="${key}">${esc(preset.label)}</option>`)
     .join('');
+  const clientStatusJson = JSON.stringify(
+    Object.fromEntries(clients.map((c) => [c.id, c.status || 'active']))
+  ).replace(/</g, '\\u003c');
+  const sigDocsJson = JSON.stringify(sigDocs || {}).replace(/</g, '\\u003c');
   const body = `
   <h1>New document request</h1>
   ${error ? `<div class="error">${esc(error)}</div>` : ''}
@@ -446,8 +639,10 @@ function newRequestPage({ user, clients, templates, preselect, error }) {
         : `<form method="post" action="/requests">
             <label for="client_id">Client</label>
             <select id="client_id" name="client_id" required>${clientOptions}</select>
+            <div id="client_warning"></div>
             <label for="template_id">Checklist template</label>
             <select id="template_id" name="template_id" required>${templateOptions}</select>
+            <div id="sig_docs"></div>
             <label for="title">Request title</label>
             <input type="text" id="title" name="title" placeholder="e.g. December bookkeeping documents">
             <label for="due_date">Due date (optional)</label>
@@ -463,15 +658,63 @@ function newRequestPage({ user, clients, templates, preselect, error }) {
             <p style="margin-top:16px"><button class="btn" type="submit">Create request and get the link</button></p>
             <p class="muted">The client gets one no-login link. The first message goes out straight away,
             then reminders follow the rhythm you picked until everything is in.</p>
-          </form>`
+          </form>
+          <script>
+            var CLIENT_STATUS = ${clientStatusJson};
+            var SIG_DOCS = ${sigDocsJson};
+            var clientSel = document.getElementById('client_id');
+            var tplSel = document.getElementById('template_id');
+            function refreshClientWarning() {
+              var box = document.getElementById('client_warning');
+              var status = CLIENT_STATUS[clientSel.value] || 'active';
+              if (status === 'paused' || status === 'archived') {
+                box.innerHTML = '<div class="error" style="margin-bottom:0">Heads up: this client is marked ' +
+                  status + '. You can still create the request, but check the client record if that was not expected.</div>';
+              } else {
+                box.innerHTML = '';
+              }
+            }
+            function refreshSigDocs() {
+              var box = document.getElementById('sig_docs');
+              var docs = SIG_DOCS[tplSel.value] || [];
+              box.innerHTML = '';
+              docs.forEach(function (d) {
+                var label = document.createElement('label');
+                label.textContent = 'Document to sign: ' + d.label + ' (you can edit this text before sending)';
+                var ta = document.createElement('textarea');
+                ta.name = 'sig_doc_' + d.itemId;
+                ta.value = d.text || '';
+                ta.style.minHeight = '180px';
+                box.appendChild(label);
+                box.appendChild(ta);
+              });
+            }
+            clientSel.addEventListener('change', refreshClientWarning);
+            tplSel.addEventListener('change', refreshSigDocs);
+            refreshClientWarning();
+            refreshSigDocs();
+          </script>`
     }
   </div>`;
   return layout({ title: 'New request', user, body });
 }
 
-function requestDetailPage({ user, request, client, items, uploadsByItem, reminders, link, notice }) {
+function requestDetailPage({ user, request, client, items, uploadsByItem, signaturesByItem, reminders, link, notice }) {
   const itemRows = items
     .map((item) => {
+      const sig = signaturesByItem ? signaturesByItem[item.id] : null;
+      const sigBlock =
+        item.item_type === 'signature' && sig
+          ? `<div style="margin-top:6px">Signed by <strong>${esc(sig.signer_name)}</strong>
+             <span class="muted">on ${fmtDateTime(sig.signed_at)}${sig.ip_address ? ` · IP ${esc(sig.ip_address)}` : ''}</span>
+             <div style="margin-top:6px">
+               <a class="btn small secondary" href="/requests/${request.id}/items/${item.id}/signature">View signature</a>
+               <a class="btn small secondary" href="/requests/${request.id}/items/${item.id}/signed-record">Download signed record</a>
+             </div>
+             <img src="/requests/${request.id}/items/${item.id}/signature" alt="Signature of ${esc(sig.signer_name)}"
+               style="max-width:280px;max-height:90px;border:1px solid var(--line);border-radius:6px;margin-top:8px;background:#fff">
+           </div>`
+          : '';
       const uploads = (uploadsByItem[item.id] || [])
         .map(
           (u) =>
@@ -491,7 +734,8 @@ function requestDetailPage({ user, request, client, items, uploadsByItem, remind
         item.item_type === 'question' && item.answer
           ? `<div class="answerbox" style="margin-top:6px">${esc(item.answer)}</div>`
           : '';
-      const reviewable = item.status === 'uploaded' || item.status === 'answered';
+      const reviewable =
+        item.status === 'uploaded' || item.status === 'answered' || item.status === 'signed';
       const review = reviewable
         ? `<form class="inline" method="post" action="/requests/${request.id}/items/${item.id}/accept">
                <button class="btn small" type="submit">Accept</button></form>
@@ -503,11 +747,21 @@ function requestDetailPage({ user, request, client, items, uploadsByItem, remind
           ? '<span class="muted">Accepted</span>'
           : item.status === 'sent_back'
             ? `<span class="muted">Sent back${item.review_note ? `: ${esc(item.review_note)}` : ''}</span>`
-            : `<span class="muted">${item.item_type === 'question' ? 'Waiting for answer' : 'Waiting for upload'}</span>`;
+            : `<span class="muted">${
+                item.item_type === 'question'
+                  ? 'Waiting for answer'
+                  : item.item_type === 'signature'
+                    ? 'Waiting for signature'
+                    : 'Waiting for upload'
+              }</span>`;
       return `<tr>
         <td><strong>${esc(item.label)}</strong>${
-          item.item_type === 'question' ? ' <span class="chip uploaded">question</span>' : ''
-        }${uploads ? `<div style="margin-top:6px">${uploads}</div>` : ''}${answer}</td>
+          item.item_type === 'question'
+            ? ' <span class="chip uploaded">question</span>'
+            : item.item_type === 'signature'
+              ? ' <span class="chip signed">signature</span>'
+              : ''
+        }${uploads ? `<div style="margin-top:6px">${uploads}</div>` : ''}${sigBlock}${answer}</td>
         <td><span class="chip ${item.status}">${item.status.replace('_', ' ')}</span></td>
         <td>${review}</td>
       </tr>`;
@@ -577,7 +831,7 @@ function shade(hex, fraction) {
   return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, '0')}`;
 }
 
-function uploadPage({ request, client, firmName, items, uploadsByItem, flash, branding }) {
+function uploadPage({ request, client, firmName, items, uploadsByItem, signaturesByItem, flash, branding }) {
   const total = items.length;
   const done = items.filter(itemDone).length;
   const pct = total ? Math.round((done / total) * 100) : 0;
@@ -598,9 +852,40 @@ function uploadPage({ request, client, firmName, items, uploadsByItem, flash, br
       const note =
         item.status === 'sent_back' && item.review_note
           ? `<div class="error">Sent back: ${esc(item.review_note)} ${
-              item.item_type === 'question' ? 'Please answer this one again.' : 'Please upload this one again.'
+              item.item_type === 'question'
+                ? 'Please answer this one again.'
+                : item.item_type === 'signature'
+                  ? 'Please sign this one again.'
+                  : 'Please upload this one again.'
             }</div>`
           : '';
+      if (item.item_type === 'signature') {
+        const sig = signaturesByItem ? signaturesByItem[item.id] : null;
+        const inner = sig
+          ? `<p>Signed by <strong>${esc(sig.signer_name)}</strong> on ${fmtDateTime(sig.signed_at)}.</p>
+             <p class="muted">${
+               item.status === 'accepted'
+                 ? 'Accepted. Thank you, nothing more needed for this item.'
+                 : 'Thank you, nothing more needed for this item unless your bookkeeper asks you to sign again.'
+             }</p>`
+          : `<div class="docbox">${esc(item.document_text || '')}</div>
+             <form method="post" action="/u/${request.token}/sign/${item.id}" class="sigform">
+               <label for="signer_name_${item.id}">Your full name</label>
+               <input type="text" id="signer_name_${item.id}" name="signer_name" required autocomplete="name" placeholder="Type your full name">
+               <label>Draw your signature</label>
+               <canvas class="sigpad" width="640" height="200"></canvas>
+               <p style="margin-top:6px"><button class="btn small secondary sigclear" type="button">Clear</button></p>
+               <label style="font-weight:400"><input type="checkbox" name="agree" value="1" class="sigagree" style="width:auto">
+                 I agree to sign this document electronically</label>
+               <p class="muted" style="font-size:13px">This is a basic electronic signature. It records your name, signature, date and IP address.</p>
+               <input type="hidden" name="signature_data" class="sigdata">
+               <p style="margin-top:8px"><button class="btn small sigsubmit" type="submit" disabled>Sign document</button></p>
+             </form>`;
+        return `<div class="card">
+          <h2 style="margin-top:0">${esc(item.label)} <span class="chip ${item.status}">${item.status.replace('_', ' ')}</span></h2>
+          ${note}${inner}
+        </div>`;
+      }
       if (item.item_type === 'question') {
         const form =
           item.status === 'accepted'
@@ -641,7 +926,7 @@ function uploadPage({ request, client, firmName, items, uploadsByItem, flash, br
   ${logo}
   <h1>${esc(request.title)}</h1>
   <p class="muted">${esc(firmName)} asked you to send the items below.
-  No account or login is needed: pick a file or take a photo for each document, and type an answer for each question.${
+  No account or login is needed: pick a file or take a photo for each document, type an answer for each question, and sign where a signature is asked for.${
     request.due_date ? `<br><strong>Due by ${esc(fmtDueDate(request.due_date))}.</strong>` : ''
   }</p>
   ${flash ? `<div class="notice">${esc(flash)}</div>` : ''}
@@ -650,7 +935,57 @@ function uploadPage({ request, client, firmName, items, uploadsByItem, flash, br
     <p class="muted" style="margin-bottom:0">${done} of ${total} items received</p>
   </div>
   ${itemCards}
-  ${done === total ? '<div class="notice">Everything is in. Thank you!</div>' : ''}`;
+  ${done === total ? '<div class="notice">Everything is in. Thank you!</div>' : ''}
+  <script>
+    // Signature pads: plain canvas drawing (mouse + touch). A form's
+    // Sign button stays disabled until the signer has typed their
+    // name, actually drawn something, and ticked the agreement box;
+    // on submit the drawing is copied into the hidden field as a PNG
+    // data URL.
+    document.querySelectorAll('.sigform').forEach(function (form) {
+      var canvas = form.querySelector('.sigpad');
+      var ctx = canvas.getContext('2d');
+      ctx.lineWidth = 2.4; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#1c2333';
+      var nameInput = form.querySelector('input[name=signer_name]');
+      var agree = form.querySelector('.sigagree');
+      var submit = form.querySelector('.sigsubmit');
+      var drawn = false, drawing = false, last = null;
+      function refresh() {
+        submit.disabled = !(drawn && agree.checked && nameInput.value.trim().length > 1);
+      }
+      function pos(e) {
+        var r = canvas.getBoundingClientRect();
+        return {
+          x: (e.clientX - r.left) * (canvas.width / r.width),
+          y: (e.clientY - r.top) * (canvas.height / r.height)
+        };
+      }
+      canvas.addEventListener('pointerdown', function (e) {
+        drawing = true; last = pos(e);
+        if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
+        e.preventDefault();
+      });
+      canvas.addEventListener('pointermove', function (e) {
+        if (!drawing) return;
+        var p = pos(e);
+        ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.lineTo(p.x, p.y); ctx.stroke();
+        last = p; drawn = true; refresh();
+      });
+      ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (ev) {
+        canvas.addEventListener(ev, function () { drawing = false; });
+      });
+      form.querySelector('.sigclear').addEventListener('click', function () {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        drawn = false; refresh();
+      });
+      nameInput.addEventListener('input', refresh);
+      agree.addEventListener('change', refresh);
+      form.addEventListener('submit', function () {
+        form.querySelector('.sigdata').value = canvas.toDataURL('image/png');
+      });
+      refresh();
+    });
+  </script>`;
   return layout({ title: request.title, body, headExtra });
 }
 
@@ -777,6 +1112,7 @@ function billingPage({ user, checkout }) {
 module.exports = {
   esc,
   fmtDate,
+  fmtDateTime,
   fmtDueDate,
   fmtSize,
   itemDone,
@@ -787,6 +1123,7 @@ module.exports = {
   signupPage,
   dashboardPage,
   clientsPage,
+  clientDetailPage,
   templatesPage,
   newRequestPage,
   requestDetailPage,

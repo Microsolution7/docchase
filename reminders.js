@@ -193,9 +193,9 @@ async function scheduleReminders(request, client) {
 
 // Create a request with its items copied from a template, its reminder
 // ladder scheduled from the chosen rhythm, and (when recurring) its
-// next_run_at set. `items` are { label, itemType, answerKind } objects
-// (plain strings are treated as file items). Shared by the web route
-// and the recurrence spawner. Returns the request row.
+// next_run_at set. `items` are { label, itemType, answerKind, docText }
+// objects (plain strings are treated as file items). Shared by the web
+// route and the recurrence spawner. Returns the request row.
 async function createRequest({
   userId,
   client,
@@ -409,6 +409,7 @@ async function processRecurring() {
         label: i.label,
         itemType: i.item_type || 'file',
         answerKind: i.answer_kind || null,
+        docText: i.document_text || null,
       })),
       title: `${baseTitle} — ${monthLabel(db.now())}`,
       recurring: true,

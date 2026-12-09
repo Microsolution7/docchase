@@ -56,6 +56,31 @@ async function notifyUpload({ user, client, request, item, fileName }) {
   }
 }
 
+async function notifySignature({ user, client, request, item }) {
+  try {
+    if (!user || !user.email) return 'skipped (bookkeeper has no email)';
+    const firm = user.firm_name || config.PRODUCT_NAME;
+    const body = [
+      `Good news: ${client.name} just signed "${item.label}" for "${request.title}".`,
+      '',
+      'The signed record, including the document text, signer name, date and signature image, is saved with the request.',
+      '',
+      'Review it here:',
+      requestPageLink(request),
+    ].join('\n');
+    const result = await sendEmail({
+      to: user.email,
+      subject: `${firm}: ${client.name} signed "${item.label}"`,
+      body,
+      html: brandedHtml(user, firm, body),
+    });
+    return result;
+  } catch (err) {
+    console.error('signature notification failed:', err.message);
+    return `failed: ${err.message}`;
+  }
+}
+
 async function notifyRequestComplete({ user, client, request }) {
   try {
     if (!user || !user.email) return 'skipped (bookkeeper has no email)';
@@ -79,4 +104,4 @@ async function notifyRequestComplete({ user, client, request }) {
   }
 }
 
-module.exports = { notifyUpload, notifyRequestComplete, requestPageLink };
+module.exports = { notifyUpload, notifySignature, notifyRequestComplete, requestPageLink };
