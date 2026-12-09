@@ -150,6 +150,14 @@ async function handlePricing(req, res) {
   send(res, 200, views.pricingPage());
 }
 
+async function handleTerms(req, res) {
+  send(res, 200, views.termsPage());
+}
+
+async function handlePrivacy(req, res) {
+  send(res, 200, views.privacyPage());
+}
+
 async function handleSignup(req, res) {
   if (req.method === 'GET') return send(res, 200, views.signupPage());
   const form = await readForm(req);
@@ -1280,6 +1288,8 @@ async function handleRequest(req, res) {
     }
     if (path === '/' && method === 'GET') return handleLanding(req, res);
     if (path === '/pricing' && method === 'GET') return handlePricing(req, res);
+    if (path === '/terms' && method === 'GET') return handleTerms(req, res);
+    if (path === '/privacy' && method === 'GET') return handlePrivacy(req, res);
     if (path === '/signup' && (method === 'GET' || method === 'POST')) return handleSignup(req, res);
     if (path === '/login' && (method === 'GET' || method === 'POST')) return handleLogin(req, res);
     if (path === '/logout' && method === 'POST') return handleLogout(req, res);
