@@ -142,6 +142,25 @@ const CSS = `
   .inline { display:inline; }
   .inline button { margin-left:6px; }
   @media (max-width:640px) { .hero h1 { font-size:31px; } h1 { font-size:25px; } }
+  /* Responsive list tables (signed-in pages): on phones each row becomes a
+     stacked card, with the status chip on the title line, labelled detail
+     lines, and side-by-side tap-friendly action buttons. Desktop unchanged. */
+  @media (max-width:640px) {
+    table.rtable, table.rtable tbody { display:block; width:100%; }
+    table.rtable .rt-head { display:none; }
+    table.rtable tr { display:block; border:1px solid var(--line); border-radius:10px;
+      padding:12px 14px; margin:0 0 12px; background:#fff; }
+    table.rtable.rt-float tr { position:relative; }
+    table.rtable td { display:block; border-bottom:0; padding:4px 0; }
+    table.rtable td:empty { display:none; }
+    table.rtable td[data-label]::before { content:attr(data-label); display:block; font-size:12px;
+      font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; margin-bottom:2px; }
+    table.rtable.rt-float td:first-child { padding-right:100px; }
+    table.rtable.rt-float td.rt-chipcell { position:absolute; top:12px; right:14px; padding:0; }
+    table.rtable td.rt-actions { display:flex; gap:10px; padding-top:10px; }
+    table.rtable td.rt-actions .btn { flex:1; text-align:center; padding:10px 12px; font-size:14px; }
+    img { max-width:100%; }
+  }
 `;
 
 function layout({ title, user, body, wide, headExtra }) {
@@ -1022,8 +1041,8 @@ function dashboardPage({ user, rows, filter }) {
         <td><a href="/requests/${request.id}">${esc(request.title)}</a><br>
           <span class="muted">${esc(client ? client.name : '')} · ${fmtDate(request.created_at)}${request.recurring ? ' · monthly' : ''}</span></td>
         <td>${progressCell(items)}</td>
-        <td><span class="chip ${request.status}">${request.status === 'complete' ? 'Complete' : 'Pending'}</span></td>
-        <td class="muted">${missing || 'Nothing missing'}</td>
+        <td class="rt-chipcell"><span class="chip ${request.status}">${request.status === 'complete' ? 'Complete' : 'Pending'}</span></td>
+        <td class="muted" data-label="Still missing">${missing || 'Nothing missing'}</td>
       </tr>`;
     })
     .join('');
@@ -1034,7 +1053,7 @@ function dashboardPage({ user, rows, filter }) {
   <div class="card">
     ${
       rows.length
-        ? `<table><tr><th>Request</th><th>Progress</th><th>Status</th><th>Still missing</th></tr>${tableRows}</table>`
+        ? `<table class="rtable rt-float"><tr class="rt-head"><th>Request</th><th>Progress</th><th>Status</th><th>Still missing</th></tr>${tableRows}</table>`
         : `<p>No requests yet. <a href="/requests/new">Create your first document request</a> and send the link to a client.</p>`
     }
   </div>`;
@@ -1054,11 +1073,11 @@ function clientsPage({ user, rows, error, notice, filters, allTags, totalCount }
   const tableRows = rows
     .map(({ client: c, tags, openCount, lastActivity }) => `<tr>
         <td><a href="/clients/${c.id}"><strong>${esc(c.name)}</strong></a><br>${tagChips(tags)}</td>
-        <td><span class="chip ${esc(c.status || 'active')}">${esc(c.status || 'active')}</span></td>
+        <td class="rt-chipcell"><span class="chip ${esc(c.status || 'active')}">${esc(c.status || 'active')}</span></td>
         <td>${esc(c.email || '')}${c.email && c.whatsapp ? '<br>' : ''}${esc(c.whatsapp || '')}</td>
-        <td>${openCount} open</td>
-        <td class="muted">${lastActivity ? fmtDate(lastActivity) : 'No activity yet'}</td>
-        <td>
+        <td data-label="Requests">${openCount} open</td>
+        <td class="muted" data-label="Last activity">${lastActivity ? fmtDate(lastActivity) : 'No activity yet'}</td>
+        <td class="rt-actions">
           <a class="btn small secondary" href="/clients/${c.id}">Open</a>
           <a class="btn small secondary" href="/requests/new?client_id=${c.id}">New request</a>
         </td>
@@ -1100,7 +1119,7 @@ function clientsPage({ user, rows, error, notice, filters, allTags, totalCount }
   <div class="card">
     ${
       rows.length
-        ? `<table><tr><th>Client</th><th>Status</th><th>Contact</th><th>Requests</th><th>Last activity</th><th></th></tr>${tableRows}</table>`
+        ? `<table class="rtable rt-float"><tr class="rt-head"><th>Client</th><th>Status</th><th>Contact</th><th>Requests</th><th>Last activity</th><th></th></tr>${tableRows}</table>`
         : '<p>No clients match. Add a client below, or clear the filters.</p>'
     }
     <p class="muted">${totalCount} client(s)${user.plan !== 'pro' ? ` on the Free plan (limit ${config.FREE_CLIENT_LIMIT}). <a href="/billing">Upgrade to Pro</a> for unlimited clients.` : ''}</p>
@@ -1446,9 +1465,9 @@ function requestDetailPage({ user, request, client, items, uploadsByItem, signat
   const reminderRows = reminders
     .map(
       (r) => `<tr>
-        <td>${esc(r.channel)}</td><td>Day ${esc(r.step)}</td><td>${fmtDate(r.due_at)}</td>
-        <td><span class="chip ${r.status === 'sent' ? 'accepted' : r.status === 'skipped' ? 'uploaded' : r.status === 'failed' ? 'sent_back' : 'pending'}">${esc(r.status)}</span></td>
-        <td class="muted">${esc(r.result || '')}</td>
+        <td>${esc(r.channel)}</td><td data-label="Step">Day ${esc(r.step)}</td><td data-label="Due">${fmtDate(r.due_at)}</td>
+        <td class="rt-chipcell"><span class="chip ${r.status === 'sent' ? 'accepted' : r.status === 'skipped' ? 'uploaded' : r.status === 'failed' ? 'sent_back' : 'pending'}">${esc(r.status)}</span></td>
+        <td class="muted" data-label="Result">${esc(r.result || '')}</td>
       </tr>`
     )
     .join('');
@@ -1480,13 +1499,13 @@ function requestDetailPage({ user, request, client, items, uploadsByItem, signat
   </div>
   <div class="card">
     <h2 style="margin-top:0">Checklist</h2>
-    <table><tr><th>Item</th><th>Status</th><th>Review</th></tr>${itemRows}</table>
+    <table class="rtable"><tr class="rt-head"><th>Item</th><th>Status</th><th>Review</th></tr>${itemRows}</table>
   </div>
   <div class="card">
     <h2 style="margin-top:0">Reminders</h2>
     ${
       reminders.length
-        ? `<table><tr><th>Channel</th><th>Step</th><th>Due</th><th>Status</th><th>Result</th></tr>${reminderRows}</table>`
+        ? `<table class="rtable rt-float"><tr class="rt-head"><th>Channel</th><th>Step</th><th>Due</th><th>Status</th><th>Result</th></tr>${reminderRows}</table>`
         : '<p class="muted">No reminders scheduled (the client has no email or WhatsApp number on file).</p>'
     }
   </div>`;
