@@ -1,0 +1,1 @@
+{"description":"DocChase - stop chasing clients for documents. Checklist links with no-login uploads and automatic email + WhatsApp reminders for bookkeepers and small accounting firms.","engines":{"node":">=22"},"license":"UNLICENSED","main":"server.js","name":"docchase","private":true,"scripts":{"start":"node server.js"},"type":"commonjs","version":"0.1.0"}

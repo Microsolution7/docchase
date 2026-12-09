@@ -1,0 +1,532 @@
+// DocChase request handler. Node.js standard library only.
+// server.js creates the HTTP server and starts the reminder worker;
+// this module holds all routing.
+const fs = require('node:fs');
+const nodePath = require('node:path');
+const db = require('./db');
+const auth = require('./auth');
+const views = require('./views');
+const paddle = require('./paddle');
+const reminders = require('./reminders');
+const { parseMultipart } = require('./multipart');
+const { createZip } = require('./zip');
+const config = require('./config');
+
+const MAX_BODY = 1024 * 1024; // 1 MB for urlencoded bodies
+const MAX_MULTIPART_BODY = 32 * 1024 * 1024; // room for phone photos
+const MAX_FILE_BYTES = 15 * 1024 * 1024; // per uploaded file
+const BLOCKED_EXTS = new Set(['.exe', '.sh', '.bat', '.js', '.php', '.html', '.htm']);
+
+const UPLOADS_DIR = nodePath.join(db.DATA_DIR, 'uploads');
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+// Database boot (schema + built-in templates) is async on the Neon
+// backend; the first request waits for it, later requests reuse it.
+const ready = db.init();
+ready.catch(() => {});
+
+// --- tiny helpers -----------------------------------------------------------
+
+function send(res, status, body, headers = {}) {
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', ...headers });
+  res.end(body);
+}
+
+function sendBuffer(res, status, buffer, headers = {}) {
+  res.writeHead(status, headers);
+  res.end(buffer);
+}
+
+function redirect(res, location, headers = {}) {
+  res.writeHead(303, { Location: location, ...headers });
+  res.end();
+}
+
+function readBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readForm(req) {
+  const raw = (await readBody(req, MAX_BODY)).toString('utf8');
+  return Object.fromEntries(new URLSearchParams(raw));
+}
+
+function cleanFilename(name) {
+  const base = String(name || 'file').split(/[\\/]/).pop();
+  const cleaned = base.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^\.+/, '');
+  return cleaned || 'file';
+}
+
+function slug(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'item';
+}
+
+async function uploadsByItem(requestId) {
+  const uploads = await db.listUploadsByRequest(requestId);
+  const map = {};
+  for (const u of uploads) {
+    (map[u.item_id] = map[u.item_id] || []).push(u);
+  }
+  return map;
+}
+
+// --- public pages -------------------------------------------------------------
+
+async function handleLanding(req, res) {
+  send(res, 200, views.landingPage());
+}
+
+async function handlePricing(req, res) {
+  send(res, 200, views.pricingPage());
+}
+
+async function handleSignup(req, res) {
+  if (req.method === 'GET') return send(res, 200, views.signupPage());
+  const form = await readForm(req);
+  const email = String(form.email || '').trim().toLowerCase();
+  const password = String(form.password || '');
+  const firmName = String(form.firm_name || '').trim();
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+    return send(res, 400, views.signupPage('Please enter a valid email address.'));
+  }
+  if (password.length < 8) {
+    return send(res, 400, views.signupPage('Password must be at least 8 characters.'));
+  }
+  if (await db.findUserByEmail(email)) {
+    return send(res, 400, views.signupPage('An account with this email already exists. Log in instead.'));
+  }
+  const userId = await db.insertUser(email, auth.hashPassword(password), db.now());
+  if (firmName) await db.updateFirmName(userId, firmName);
+  const token = await auth.createSession(userId);
+  redirect(res, '/dashboard', { 'Set-Cookie': auth.sessionCookie(token) });
+}
+
+async function handleLogin(req, res) {
+  if (req.method === 'GET') return send(res, 200, views.loginPage());
+  const form = await readForm(req);
+  const email = String(form.email || '').trim().toLowerCase();
+  const user = await db.findUserByEmail(email);
+  if (!user || !auth.verifyPassword(String(form.password || ''), user.password_hash)) {
+    return send(res, 401, views.loginPage('Email or password is not correct.'));
+  }
+  const token = await auth.createSession(user.id);
+  redirect(res, '/dashboard', { 'Set-Cookie': auth.sessionCookie(token) });
+}
+
+async function handleLogout(req, res) {
+  const cookie = req.headers.cookie || '';
+  const match = cookie.match(/(?:^|;\s*)sid=([a-f0-9]{64})/);
+  if (match) await db.deleteSession(match[1]);
+  redirect(res, '/', { 'Set-Cookie': auth.clearSessionCookie() });
+}
+
+// --- client upload page (no login) ----------------------------------------------
+
+async function loadPublicRequest(token) {
+  const request = await db.findRequestByToken(token);
+  if (!request) return null;
+  const client = await db.findClientById(request.client_id);
+  const user = await db.findUserById(request.user_id);
+  const items = await db.listItemsByRequest(request.id);
+  const byItem = await uploadsByItem(request.id);
+  return { request, client, user, items, byItem };
+}
+
+async function handleUploadPage(req, res, token, query) {
+  const data = await loadPublicRequest(token);
+  if (!data) {
+    return send(res, 404, views.messagePage({
+      title: 'Not found',
+      heading: 'This link is not valid',
+      text: 'Please check the link your bookkeeper sent you, or ask them to send it again.',
+    }));
+  }
+  send(res, 200, views.uploadPage({
+    request: data.request,
+    client: data.client,
+    firmName: (data.user && data.user.firm_name) || config.PRODUCT_NAME,
+    items: data.items,
+    uploadsByItem: data.byItem,
+    flash: query.get('flash') || '',
+  }));
+}
+
+async function handleUploadSubmit(req, res, token, itemId) {
+  const data = await loadPublicRequest(token);
+  if (!data) return send(res, 404, 'Not found');
+  const item = data.items.find((i) => i.id === Number(itemId));
+  if (!item) return redirect(res, `/u/${token}`);
+
+  const raw = await readBody(req, MAX_MULTIPART_BODY);
+  const { files } = parseMultipart(raw, req.headers['content-type']);
+  const file = files.find((f) => f.fieldName === 'file') || files[0];
+  const back = (msg) => redirect(res, `/u/${token}?flash=${encodeURIComponent(msg)}`);
+  if (!file) return back('No file was received. Please choose a file and try again.');
+  if (file.data.length > MAX_FILE_BYTES) return back('That file is too large (15 MB max). Please try a smaller file.');
+  const originalName = cleanFilename(file.filename);
+  const ext = nodePath.extname(originalName).toLowerCase();
+  if (BLOCKED_EXTS.has(ext)) return back('That file type is not allowed. Please upload a photo or a PDF.');
+
+  const dir = nodePath.join(
+    UPLOADS_DIR,
+    String(data.request.user_id),
+    String(data.request.client_id),
+    String(data.request.id)
+  );
+  fs.mkdirSync(dir, { recursive: true });
+  const storedName = `${item.id}-${Date.now()}-${originalName}`;
+  const fullPath = nodePath.join(dir, storedName);
+  fs.writeFileSync(fullPath, file.data);
+  const relPath = nodePath.relative(db.DATA_DIR, fullPath);
+
+  await db.insertUpload({
+    requestId: data.request.id,
+    itemId: item.id,
+    originalName,
+    storedName,
+    relPath,
+    size: file.data.length,
+    contentType: file.contentType,
+  });
+  await db.updateItemStatus(item.id, 'uploaded', null);
+  await db.refreshRequestStatus(data.request.id);
+  return back(`Received: ${originalName}. Thank you!`);
+}
+
+// --- bookkeeper area ---------------------------------------------------------------
+
+async function handleDashboard(req, res, user, query) {
+  const filter = ['open', 'complete'].includes(query.get('status')) ? query.get('status') : 'all';
+  const requests = await db.listRequestsByUser(user.id, filter);
+  const rows = [];
+  for (const request of requests) {
+    rows.push({
+      request,
+      client: await db.findClientById(request.client_id),
+      items: await db.listItemsByRequest(request.id),
+    });
+  }
+  send(res, 200, views.dashboardPage({ user, rows, filter }));
+}
+
+async function handleClients(req, res, user, query) {
+  if (req.method === 'POST') {
+    const form = await readForm(req);
+    const name = String(form.name || '').trim();
+    if (!name) {
+      const clients = await db.listClientsByUser(user.id);
+      return send(res, 400, views.clientsPage({ user, clients, error: 'Client name is required.' }));
+    }
+    const count = await db.countClientsByUser(user.id);
+    if (user.plan !== 'pro' && count >= config.FREE_CLIENT_LIMIT) {
+      const clients = await db.listClientsByUser(user.id);
+      return send(res, 403, views.clientsPage({
+        user,
+        clients,
+        error: `The Free plan is limited to ${config.FREE_CLIENT_LIMIT} clients. Upgrade to Pro for unlimited clients.`,
+      }));
+    }
+    await db.insertClient(
+      user.id,
+      name,
+      String(form.email || '').trim(),
+      String(form.whatsapp || '').trim()
+    );
+    return redirect(res, '/clients');
+  }
+  const clients = await db.listClientsByUser(user.id);
+  send(res, 200, views.clientsPage({ user, clients, notice: query.get('notice') || '' }));
+}
+
+async function handleClientDelete(req, res, user, clientId) {
+  await db.deleteClient(Number(clientId), user.id);
+  redirect(res, '/clients');
+}
+
+async function handleTemplates(req, res, user) {
+  if (req.method === 'POST') {
+    const form = await readForm(req);
+    const name = String(form.name || '').trim();
+    const items = String(form.items || '')
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (name && items.length) {
+      await db.insertTemplate(user.id, name, items);
+    }
+    return redirect(res, '/templates');
+  }
+  const templates = await db.listTemplatesForUser(user.id);
+  const withItems = [];
+  for (const template of templates) {
+    withItems.push({ template, items: await db.listTemplateItems(template.id) });
+  }
+  send(res, 200, views.templatesPage({ user, templates: withItems }));
+}
+
+async function handleTemplateDelete(req, res, user, templateId) {
+  await db.deleteTemplate(Number(templateId), user.id);
+  redirect(res, '/templates');
+}
+
+async function handleNewRequest(req, res, user, query) {
+  const clients = await db.listClientsByUser(user.id);
+  const templates = await db.listTemplatesForUser(user.id);
+  send(res, 200, views.newRequestPage({
+    user,
+    clients,
+    templates,
+    preselect: {
+      clientId: Number(query.get('client_id')) || null,
+      templateId: Number(query.get('template_id')) || null,
+    },
+    error: query.get('error') || '',
+  }));
+}
+
+async function handleCreateRequest(req, res, user) {
+  const form = await readForm(req);
+  const client = await db.findClientById(Number(form.client_id));
+  const template = await db.findTemplateById(Number(form.template_id));
+  if (!client || client.user_id !== user.id || !template ||
+      !(template.is_builtin || template.user_id === user.id)) {
+    return redirect(res, '/requests/new?error=' + encodeURIComponent('Please pick a client and a template.'));
+  }
+  const itemLabels = (await db.listTemplateItems(template.id)).map((i) => i.label);
+  if (!itemLabels.length) {
+    return redirect(res, '/requests/new?error=' + encodeURIComponent('That template has no items.'));
+  }
+  const title =
+    String(form.title || '').trim() ||
+    `${template.name} — ${reminders.monthLabel(db.now())}`;
+  const request = await reminders.createRequest({
+    userId: user.id,
+    client,
+    templateId: template.id,
+    itemLabels,
+    title,
+    recurring: form.recurring === '1',
+  });
+  redirect(res, `/requests/${request.id}?notice=` + encodeURIComponent('Request created. The first message is on its way and reminders are scheduled.'));
+}
+
+async function loadOwnedRequest(user, requestId) {
+  const request = await db.findRequestById(Number(requestId));
+  if (!request || request.user_id !== user.id) return null;
+  return request;
+}
+
+async function handleRequestDetail(req, res, user, requestId, query) {
+  const request = await loadOwnedRequest(user, requestId);
+  if (!request) {
+    return send(res, 404, views.messagePage({
+      title: 'Not found', heading: 'Request not found', text: 'This request does not exist.', user,
+    }));
+  }
+  const client = await db.findClientById(request.client_id);
+  const items = await db.listItemsByRequest(request.id);
+  const byItem = await uploadsByItem(request.id);
+  const reminderRows = await db.listRemindersByRequest(request.id);
+  // The upload link is relative in the page unless PUBLIC_BASE_URL is set;
+  // the reminder engine uses the same base for emailed links.
+  const link = `${reminders.uploadLink(request)}`;
+  send(res, 200, views.requestDetailPage({
+    user, request, client, items, uploadsByItem: byItem, reminders: reminderRows,
+    link, notice: query.get('notice') || '',
+  }));
+}
+
+async function handleItemReview(req, res, user, requestId, itemId, action) {
+  const request = await loadOwnedRequest(user, requestId);
+  if (!request) return send(res, 404, 'Not found');
+  const item = await db.findItemById(Number(itemId));
+  if (!item || item.request_id !== request.id) return redirect(res, `/requests/${request.id}`);
+  if (action === 'accept') {
+    await db.updateItemStatus(item.id, 'accepted', null);
+  } else {
+    const form = await readForm(req);
+    const note = String(form.note || '').trim() || 'Please upload this document again.';
+    await db.updateItemStatus(item.id, 'sent_back', note);
+  }
+  await db.refreshRequestStatus(request.id);
+  redirect(res, `/requests/${request.id}`);
+}
+
+async function handleDownload(req, res, user, requestId, uploadId) {
+  const request = await loadOwnedRequest(user, requestId);
+  if (!request) return send(res, 404, 'Not found');
+  const upload = await db.findUploadById(Number(uploadId));
+  if (!upload || upload.request_id !== request.id) return send(res, 404, 'Not found');
+  const fullPath = nodePath.join(db.DATA_DIR, upload.rel_path);
+  if (!fs.existsSync(fullPath)) return send(res, 404, 'File is missing on the server.');
+  const data = fs.readFileSync(fullPath);
+  sendBuffer(res, 200, data, {
+    'Content-Type': upload.content_type || 'application/octet-stream',
+    'Content-Disposition': `attachment; filename="${upload.original_name.replace(/"/g, '')}"`,
+    'Content-Length': data.length,
+  });
+}
+
+async function handleZip(req, res, user, requestId) {
+  const request = await loadOwnedRequest(user, requestId);
+  if (!request) return send(res, 404, 'Not found');
+  const client = await db.findClientById(request.client_id);
+  const items = await db.listItemsByRequest(request.id);
+  const itemById = new Map(items.map((i) => [i.id, i]));
+  const uploads = await db.listUploadsByRequest(request.id);
+  const usedNames = new Set();
+  const files = [];
+  for (const upload of uploads) {
+    const fullPath = nodePath.join(db.DATA_DIR, upload.rel_path);
+    if (!fs.existsSync(fullPath)) continue;
+    const item = itemById.get(upload.item_id);
+    let name = `${slug(client ? client.name : 'client')}/${slug(item ? item.label : 'document')}/${upload.original_name}`;
+    let n = 2;
+    const base = name;
+    while (usedNames.has(name)) {
+      const ext = nodePath.extname(base);
+      name = `${base.slice(0, base.length - ext.length)} (${n++})${ext}`;
+    }
+    usedNames.add(name);
+    files.push({ name, data: fs.readFileSync(fullPath), mtime: new Date(upload.uploaded_at) });
+  }
+  const zip = createZip(files);
+  sendBuffer(res, 200, zip, {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': `attachment; filename="${slug(request.title)}.zip"`,
+    'Content-Length': zip.length,
+  });
+}
+
+async function handleRequestDelete(req, res, user, requestId) {
+  const request = await loadOwnedRequest(user, requestId);
+  if (request) {
+    const dir = nodePath.join(UPLOADS_DIR, String(user.id), String(request.client_id), String(request.id));
+    fs.rmSync(dir, { recursive: true, force: true });
+    await db.deleteRequest(request.id, user.id);
+  }
+  redirect(res, '/dashboard');
+}
+
+async function handleSettings(req, res, user) {
+  if (req.method === 'POST') {
+    const form = await readForm(req);
+    await db.updateFirmName(user.id, String(form.firm_name || '').trim() || null);
+    const fresh = await db.findUserById(user.id);
+    return send(res, 200, views.settingsPage({ user: fresh, saved: true }));
+  }
+  send(res, 200, views.settingsPage({ user, saved: false }));
+}
+
+async function handleBilling(req, res, user) {
+  send(res, 200, views.billingPage({ user, checkout: paddle.checkoutForClient() }));
+}
+
+// --- Paddle webhook ---------------------------------------------------------------
+
+async function handlePaddleWebhook(req, res) {
+  if (!paddle.webhookConfigured()) {
+    res.writeHead(503, { 'Content-Type': 'text/plain' });
+    return res.end('Paddle webhook is not configured');
+  }
+  const raw = (await readBody(req, MAX_BODY)).toString('utf8');
+  if (!paddle.verifyWebhookSignature(raw, req.headers['paddle-signature'])) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    return res.end('Invalid signature');
+  }
+  let event;
+  try {
+    event = JSON.parse(raw);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    return res.end('Invalid JSON');
+  }
+  await paddle.applyWebhookEvent(event);
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('ok');
+}
+
+// --- router -------------------------------------------------------------------------
+
+async function handleRequest(req, res) {
+  try {
+    await ready;
+    const url = new URL(req.url, 'http://localhost');
+    const path = url.pathname;
+    const method = req.method;
+
+    if (path === '/favicon.ico') {
+      res.writeHead(204);
+      return res.end();
+    }
+    if (path === '/' && method === 'GET') return handleLanding(req, res);
+    if (path === '/pricing' && method === 'GET') return handlePricing(req, res);
+    if (path === '/signup' && (method === 'GET' || method === 'POST')) return handleSignup(req, res);
+    if (path === '/login' && (method === 'GET' || method === 'POST')) return handleLogin(req, res);
+    if (path === '/logout' && method === 'POST') return handleLogout(req, res);
+    if (path === '/webhooks/paddle' && method === 'POST') return handlePaddleWebhook(req, res);
+
+    let m;
+    if ((m = path.match(/^\/u\/([a-f0-9]+)$/)) && method === 'GET') {
+      return handleUploadPage(req, res, m[1], url.searchParams);
+    }
+    if ((m = path.match(/^\/u\/([a-f0-9]+)\/upload\/(\d+)$/)) && method === 'POST') {
+      return handleUploadSubmit(req, res, m[1], m[2]);
+    }
+
+    // Everything below requires a signed-in bookkeeper.
+    const user = await auth.userFromRequest(req);
+    if (!user) return redirect(res, '/login');
+
+    if (path === '/dashboard' && method === 'GET') return handleDashboard(req, res, user, url.searchParams);
+    if (path === '/clients' && (method === 'GET' || method === 'POST')) return handleClients(req, res, user, url.searchParams);
+    if ((m = path.match(/^\/clients\/(\d+)\/delete$/)) && method === 'POST') return handleClientDelete(req, res, user, m[1]);
+    if (path === '/templates' && (method === 'GET' || method === 'POST')) return handleTemplates(req, res, user);
+    if ((m = path.match(/^\/templates\/(\d+)\/delete$/)) && method === 'POST') return handleTemplateDelete(req, res, user, m[1]);
+    if (path === '/requests/new' && method === 'GET') return handleNewRequest(req, res, user, url.searchParams);
+    if (path === '/requests' && method === 'POST') return handleCreateRequest(req, res, user);
+    if ((m = path.match(/^\/requests\/(\d+)$/)) && method === 'GET') return handleRequestDetail(req, res, user, m[1], url.searchParams);
+    if ((m = path.match(/^\/requests\/(\d+)\/items\/(\d+)\/(accept|sendback)$/)) && method === 'POST') {
+      return handleItemReview(req, res, user, m[1], m[2], m[3]);
+    }
+    if ((m = path.match(/^\/requests\/(\d+)\/download\/(\d+)$/)) && method === 'GET') {
+      return handleDownload(req, res, user, m[1], m[2]);
+    }
+    if ((m = path.match(/^\/requests\/(\d+)\/zip$/)) && method === 'GET') return handleZip(req, res, user, m[1]);
+    if ((m = path.match(/^\/requests\/(\d+)\/delete$/)) && method === 'POST') return handleRequestDelete(req, res, user, m[1]);
+    if (path === '/settings' && (method === 'GET' || method === 'POST')) return handleSettings(req, res, user);
+    if (path === '/billing' && method === 'GET') return handleBilling(req, res, user);
+
+    send(res, 404, views.messagePage({
+      title: 'Not found', heading: 'Page not found', text: 'That page does not exist.', user,
+    }));
+  } catch (err) {
+    console.error('request failed:', err);
+    if (!res.headersSent) {
+      send(res, 500, views.messagePage({
+        title: 'Error', heading: 'Something went wrong', text: 'Please try again in a moment.',
+      }));
+    } else {
+      res.end();
+    }
+  }
+}
+
+module.exports = { handleRequest };
