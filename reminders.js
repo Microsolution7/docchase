@@ -2,8 +2,18 @@
 //
 // When a request is created, one reminder row per channel per step is
 // scheduled from config.REMINDER_DAYS (day 0 = the request itself, then
-// days 3, 5, 7). The worker (started by server.js, ticking every
-// config.REMINDER_INTERVAL_MS) processes due rows:
+// days 3, 5, 7). Due rows are processed by whichever trigger exists on
+// the host:
+//
+//   - day 0 rows are dispatched immediately, inside the create-request
+//     cycle (dispatchInitialReminders), so the first message goes out
+//     even on hosts with no long-running process;
+//   - the local worker (started by server.js, ticking every
+//     config.REMINDER_INTERVAL_MS) processes due rows via tick();
+//   - on serverless hosts (Vercel) the /api/cron-reminders endpoint runs
+//     the same shared processing when a scheduler calls it.
+//
+// Processing one row works the same everywhere:
 //
 //   - request already complete  -> reminder marked "skipped"
 //   - email channel             -> sent via mailer (Resend, or queued to
@@ -142,43 +152,91 @@ function buildMessage({ request, client, user, items, step }) {
   };
 }
 
-// Process every due reminder once. Returns a small summary for logging.
-async function processDueReminders() {
-  const due = await db.listDueReminders();
-  let sent = 0;
-  let skipped = 0;
-  for (const reminder of due) {
+// Process one due reminder row end to end and record the outcome on the
+// row itself. Returns the outcome: 'sent' (a provider accepted it),
+// 'queued' (no provider configured, parked in the outbox), 'skipped'
+// (nothing to send: the request is complete or gone), or 'failed'.
+// Completeness is re-checked here, at send time, so a request that
+// completes never gets another reminder, and a sent-back item makes the
+// still-pending steps relevant again on their own. Never throws.
+async function processReminder(reminder) {
+  try {
     const request = await db.findRequestById(reminder.request_id);
     if (!request) {
       await db.updateReminder(reminder.id, 'skipped', 'request no longer exists');
-      skipped++;
-      continue;
+      return 'skipped';
     }
     const status = await db.refreshRequestStatus(request.id);
     if (status === 'complete') {
       await db.updateReminder(reminder.id, 'skipped', 'request complete');
-      skipped++;
-      continue;
+      return 'skipped';
     }
     const client = await db.findClientById(request.client_id);
     const user = await db.findUserById(request.user_id);
     const items = await db.listItemsByRequest(request.id);
     const msg = buildMessage({ request, client, user, items, step: reminder.step });
-    try {
-      let result;
-      if (reminder.channel === 'email') {
-        result = await sendEmail({ to: client.email, subject: msg.subject, body: msg.body });
-      } else {
-        result = await deliverWhatsApp({ to: client.whatsapp, body: `${msg.subject}\n\n${msg.body}` });
-      }
-      const failed = typeof result === 'string' && result.startsWith('failed');
-      await db.updateReminder(reminder.id, failed ? 'failed' : 'sent', result);
-      if (!failed) sent++;
-    } catch (err) {
-      await db.updateReminder(reminder.id, 'failed', `failed: ${err.message}`);
+    let result;
+    if (reminder.channel === 'email') {
+      result = await sendEmail({ to: client.email, subject: msg.subject, body: msg.body });
+    } else {
+      result = await deliverWhatsApp({ to: client.whatsapp, body: `${msg.subject}\n\n${msg.body}` });
     }
+    if (typeof result === 'string' && result.startsWith('failed')) {
+      await db.updateReminder(reminder.id, 'failed', result);
+      return 'failed';
+    }
+    await db.updateReminder(reminder.id, 'sent', result);
+    return typeof result === 'string' && result.startsWith('queued') ? 'queued' : 'sent';
+  } catch (err) {
+    try {
+      await db.updateReminder(reminder.id, 'failed', `failed: ${err.message}`);
+    } catch {
+      // The row update failed too; the outcome is still 'failed'.
+    }
+    return 'failed';
   }
-  return { due: due.length, sent, skipped };
+}
+
+function emptySummary() {
+  return { processed: 0, sent: 0, queued: 0, skipped: 0, failed: 0 };
+}
+
+function tally(summary, outcome) {
+  summary.processed++;
+  if (outcome === 'sent') summary.sent++;
+  else if (outcome === 'queued') summary.queued++;
+  else if (outcome === 'skipped') summary.skipped++;
+  else summary.failed++;
+}
+
+// Immediately process a request's day-0 (step 0) reminders. Called from
+// the create-request route so the first email and WhatsApp messages go
+// out in the same cycle that created the request, instead of waiting
+// for a worker tick that may never come on a serverless host. Never
+// throws: dispatch problems are recorded on the reminder rows and in
+// the returned summary, not surfaced to the bookkeeper.
+async function dispatchInitialReminders(requestId) {
+  const summary = emptySummary();
+  try {
+    const rows = await db.listRemindersByRequest(requestId);
+    for (const reminder of rows) {
+      if (Number(reminder.step) !== 0 || reminder.status !== 'pending') continue;
+      tally(summary, await processReminder(reminder));
+    }
+  } catch (err) {
+    console.error('initial reminder dispatch failed:', err.message);
+  }
+  return summary;
+}
+
+// Process every due reminder once. Returns a summary of what happened.
+async function processDueReminders() {
+  const due = await db.listDueReminders();
+  const summary = emptySummary();
+  for (const reminder of due) {
+    tally(summary, await processReminder(reminder));
+  }
+  return summary;
 }
 
 // Spawn the next month's request for every due recurring carrier.
@@ -237,6 +295,8 @@ function startWorker() {
 module.exports = {
   createRequest,
   scheduleReminders,
+  processReminder,
+  dispatchInitialReminders,
   processDueReminders,
   processRecurring,
   startWorker,

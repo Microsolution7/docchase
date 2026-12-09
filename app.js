@@ -324,6 +324,14 @@ async function handleCreateRequest(req, res, user) {
     title,
     recurring: form.recurring === '1',
   });
+  // Fire the day-0 messages right now, in this same cycle: the email is
+  // attempted through the mailer and WhatsApp through the whatsapp
+  // module (sent for real when a provider is configured, queued to the
+  // outbox otherwise). This cannot wait for the local worker: on
+  // serverless hosts there is no long-running process to tick. Dispatch
+  // never throws and its outcome lives on the reminder rows, so a
+  // delivery problem can never fail the creation itself.
+  await reminders.dispatchInitialReminders(request.id);
   redirect(res, `/requests/${request.id}?notice=` + encodeURIComponent('Request created. The first message is on its way and reminders are scheduled.'));
 }
 
@@ -439,6 +447,35 @@ async function handleBilling(req, res, user) {
   send(res, 200, views.billingPage({ user, checkout: paddle.checkoutForClient() }));
 }
 
+// --- Reminder cron endpoint --------------------------------------------------
+//
+// Serverless hosts have no long-running process, so no worker ticks
+// there. An external scheduler (Vercel Cron, see vercel.json in the
+// deploy copy) calls this endpoint instead; it runs exactly the shared
+// processing the local worker uses: monthly recurrences first (so a
+// freshly spawned request's day-0 messages are due in the same run),
+// then every due reminder. When CRON_SECRET is set, callers must
+// present it as an "Authorization: Bearer <secret>" header (what Vercel
+// Cron sends automatically) or a ?key= parameter. When it is not set
+// (local/dev) the endpoint still runs, but logs a warning.
+async function handleCronReminders(req, res, query) {
+  const secret = process.env.CRON_SECRET;
+  if (secret) {
+    const authz = req.headers.authorization || '';
+    const provided = authz.startsWith('Bearer ') ? authz.slice('Bearer '.length) : query.get('key');
+    if (provided !== secret) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, error: 'unauthorized' }));
+    }
+  } else {
+    console.warn('cron-reminders: CRON_SECRET is not set, endpoint is unauthenticated (dev mode)');
+  }
+  const recurring = await reminders.processRecurring();
+  const summary = await reminders.processDueReminders();
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ ok: true, ...summary, recurringSpawned: recurring.spawned }));
+}
+
 // --- Paddle webhook ---------------------------------------------------------------
 
 async function handlePaddleWebhook(req, res) {
@@ -482,6 +519,9 @@ async function handleRequest(req, res) {
     if (path === '/login' && (method === 'GET' || method === 'POST')) return handleLogin(req, res);
     if (path === '/logout' && method === 'POST') return handleLogout(req, res);
     if (path === '/webhooks/paddle' && method === 'POST') return handlePaddleWebhook(req, res);
+    if (path === '/api/cron-reminders' && (method === 'GET' || method === 'POST')) {
+      return handleCronReminders(req, res, url.searchParams);
+    }
 
     let m;
     if ((m = path.match(/^\/u\/([a-f0-9]+)$/)) && method === 'GET') {
