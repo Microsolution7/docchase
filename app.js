@@ -11,6 +11,7 @@ const reminders = require('./reminders');
 const storage = require('./storage');
 const notifications = require('./notifications');
 const driveExports = require('./exports');
+const pwa = require('./pwa');
 const { parseMultipart } = require('./multipart');
 const { createZip } = require('./zip');
 const config = require('./config');
@@ -156,6 +157,47 @@ async function handleTerms(req, res) {
 
 async function handlePrivacy(req, res) {
   send(res, 200, views.privacyPage());
+}
+
+// --- PWA assets -----------------------------------------------------------------
+// Manifest, service worker, offline page and app icons. All public:
+// browsers fetch them without a session. The service worker file
+// itself is served no-cache so updates are picked up promptly; the
+// icons are immutable per release and get a long cache.
+
+async function handleManifest(req, res) {
+  const body = Buffer.from(pwa.manifestJson(), 'utf8');
+  sendBuffer(res, 200, body, {
+    'Content-Type': 'application/manifest+json; charset=utf-8',
+    'Cache-Control': 'public, max-age=3600',
+    'Content-Length': body.length,
+  });
+}
+
+async function handleServiceWorker(req, res) {
+  const body = Buffer.from(pwa.serviceWorkerJs(), 'utf8');
+  sendBuffer(res, 200, body, {
+    'Content-Type': 'application/javascript; charset=utf-8',
+    'Cache-Control': 'no-cache',
+    'Content-Length': body.length,
+  });
+}
+
+async function handleOfflinePage(req, res) {
+  send(res, 200, pwa.offlinePageHtml());
+}
+
+async function handlePwaIcon(req, res, name) {
+  const data = pwa.iconBuffer(name);
+  if (!data) {
+    res.writeHead(404);
+    return res.end();
+  }
+  sendBuffer(res, 200, data, {
+    'Content-Type': 'image/png',
+    'Cache-Control': 'public, max-age=2592000, immutable',
+    'Content-Length': data.length,
+  });
 }
 
 async function handleSignup(req, res) {
@@ -1290,6 +1332,9 @@ async function handleRequest(req, res) {
     if (path === '/pricing' && method === 'GET') return handlePricing(req, res);
     if (path === '/terms' && method === 'GET') return handleTerms(req, res);
     if (path === '/privacy' && method === 'GET') return handlePrivacy(req, res);
+    if (path === '/manifest.webmanifest' && method === 'GET') return handleManifest(req, res);
+    if (path === '/sw.js' && method === 'GET') return handleServiceWorker(req, res);
+    if (path === '/offline.html' && method === 'GET') return handleOfflinePage(req, res);
     if (path === '/signup' && (method === 'GET' || method === 'POST')) return handleSignup(req, res);
     if (path === '/login' && (method === 'GET' || method === 'POST')) return handleLogin(req, res);
     if (path === '/logout' && method === 'POST') return handleLogout(req, res);
@@ -1299,6 +1344,9 @@ async function handleRequest(req, res) {
     }
 
     let m;
+    if ((m = path.match(/^\/icons\/([a-z0-9.-]+)$/)) && method === 'GET') {
+      return handlePwaIcon(req, res, m[1]);
+    }
     if ((m = path.match(/^\/brand\/logo\/(\d+)$/)) && method === 'GET') {
       return handleBrandLogo(req, res, m[1]);
     }

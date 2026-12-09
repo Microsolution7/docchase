@@ -185,6 +185,7 @@ function layout({ title, user, body, wide, headExtra }) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)} · ${esc(NAME)}</title>
+${PWA_HEAD}
 <style>${CSS}</style>
 ${headExtra || ''}
 </head>
@@ -195,9 +196,24 @@ ${headExtra || ''}
 </div></header>
 <main><div class="wrap">${body}</div></main>
 <footer><div class="wrap">${esc(NAME)} · ${esc(config.PRODUCT_TAGLINE)} Made for bookkeepers and small accounting firms.</div></footer>
+${PWA_SCRIPT}
 </body>
 </html>`;
 }
+
+// PWA metadata and service worker registration, shared by both layouts
+// (the signed-in app layout and the public marketing shell). The
+// manifest, icons and /sw.js itself are served from app.js / pwa.js.
+const PWA_HEAD = `
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="${config.DEFAULT_ACCENT}">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="${esc(NAME)}">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">`;
+
+const PWA_SCRIPT = `<script>if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('/sw.js').catch(function(){});});}</script>`;
 
 function messagePage({ title, heading, text, user }) {
   return layout({
@@ -402,6 +418,7 @@ function publicLayout({ title, description, body }) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)} · ${esc(NAME)}</title>
 ${description ? `<meta name="description" content="${esc(description)}">` : ''}
+${PWA_HEAD}
 <style>${PUBLIC_CSS}</style>
 </head>
 <body>
@@ -458,6 +475,7 @@ ${description ? `<meta name="description" content="${esc(description)}">` : ''}
   </div>
 </div></footer>
 </div>
+${PWA_SCRIPT}
 </body>
 </html>`;
 }
