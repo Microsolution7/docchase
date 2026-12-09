@@ -205,6 +205,8 @@ const SCHEMA_STATEMENTS = [
     original_name TEXT NOT NULL,
     stored_name   TEXT NOT NULL,
     rel_path      TEXT NOT NULL,
+    blob_url      TEXT,
+    blob_pathname TEXT,
     size          INTEGER NOT NULL DEFAULT 0,
     content_type  TEXT,
     uploaded_at   TEXT NOT NULL
@@ -234,6 +236,26 @@ const SCHEMA_STATEMENTS = [
 
 async function ensureSchema() {
   for (const sql of SCHEMA_STATEMENTS) await execute(sql);
+  await ensureUploadStorageColumns();
+}
+
+// The uploads table gained blob_url / blob_pathname when permanent cloud
+// storage (Vercel Blob) was added. CREATE TABLE IF NOT EXISTS does not
+// add columns to a table that already exists, so databases created
+// before that upgrade are migrated here. New databases get the columns
+// from the CREATE TABLE above and this is a no-op for them.
+async function ensureUploadStorageColumns() {
+  if (useNeon) {
+    await execute('ALTER TABLE uploads ADD COLUMN IF NOT EXISTS blob_url TEXT');
+    await execute('ALTER TABLE uploads ADD COLUMN IF NOT EXISTS blob_pathname TEXT');
+    return;
+  }
+  const cols = await queryAll('PRAGMA table_info(uploads)');
+  const names = new Set(cols.map((c) => c.name));
+  if (!names.has('blob_url')) await execute('ALTER TABLE uploads ADD COLUMN blob_url TEXT');
+  if (!names.has('blob_pathname')) {
+    await execute('ALTER TABLE uploads ADD COLUMN blob_pathname TEXT');
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -509,13 +531,38 @@ async function deleteRequest(id, userId) {
 }
 
 // --- uploads ---
-async function insertUpload({ requestId, itemId, originalName, storedName, relPath, size, contentType }) {
+// relPath is the file's path under DATA_DIR for disk-backed uploads.
+// Blob-backed uploads (permanent cloud storage) carry blobUrl and
+// blobPathname instead; relPath then holds the blob pathname so the
+// record still has a meaningful storage path.
+async function insertUpload({
+  requestId,
+  itemId,
+  originalName,
+  storedName,
+  relPath,
+  blobUrl = null,
+  blobPathname = null,
+  size,
+  contentType,
+}) {
   const info = await execute(
     `INSERT INTO uploads
-       (request_id, item_id, original_name, stored_name, rel_path, size,
-        content_type, uploaded_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [requestId, itemId, originalName, storedName, relPath, size, contentType || null, now()]
+       (request_id, item_id, original_name, stored_name, rel_path,
+        blob_url, blob_pathname, size, content_type, uploaded_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      requestId,
+      itemId,
+      originalName,
+      storedName,
+      relPath,
+      blobUrl,
+      blobPathname,
+      size,
+      contentType || null,
+      now(),
+    ]
   );
   return info.lastInsertRowid;
 }

@@ -8,6 +8,8 @@ const auth = require('./auth');
 const views = require('./views');
 const paddle = require('./paddle');
 const reminders = require('./reminders');
+const storage = require('./storage');
+const notifications = require('./notifications');
 const { parseMultipart } = require('./multipart');
 const { createZip } = require('./zip');
 const config = require('./config');
@@ -184,29 +186,63 @@ async function handleUploadSubmit(req, res, token, itemId) {
   const ext = nodePath.extname(originalName).toLowerCase();
   if (BLOCKED_EXTS.has(ext)) return back('That file type is not allowed. Please upload a photo or a PDF.');
 
-  const dir = nodePath.join(
-    UPLOADS_DIR,
-    String(data.request.user_id),
-    String(data.request.client_id),
-    String(data.request.id)
-  );
-  fs.mkdirSync(dir, { recursive: true });
+  // Persist the bytes through the storage layer: Vercel Blob when
+  // BLOB_READ_WRITE_TOKEN is set (permanent cloud storage), local disk
+  // otherwise. A storage failure is the one error that fails the
+  // upload, since without the bytes there is nothing to record.
   const storedName = `${item.id}-${Date.now()}-${originalName}`;
-  const fullPath = nodePath.join(dir, storedName);
-  fs.writeFileSync(fullPath, file.data);
-  const relPath = nodePath.relative(db.DATA_DIR, fullPath);
+  let stored;
+  try {
+    stored = await storage.storeUpload({
+      userId: data.request.user_id,
+      clientId: data.request.client_id,
+      requestId: data.request.id,
+      storedName,
+      data: file.data,
+      contentType: file.contentType,
+    });
+  } catch (err) {
+    console.error('upload storage failed:', err.message);
+    return back('Sorry, that upload could not be saved. Please try again.');
+  }
 
   await db.insertUpload({
     requestId: data.request.id,
     itemId: item.id,
     originalName,
     storedName,
-    relPath,
+    relPath: stored.relPath,
+    blobUrl: stored.blobUrl,
+    blobPathname: stored.blobPathname,
     size: file.data.length,
     contentType: file.contentType,
   });
   await db.updateItemStatus(item.id, 'uploaded', null);
-  await db.refreshRequestStatus(data.request.id);
+  const wasComplete = data.request.status === 'complete';
+  const newStatus = await db.refreshRequestStatus(data.request.id);
+
+  // Tell the bookkeeper. Notifications are best-effort by design (they
+  // queue to the outbox when no mail provider is configured) and are
+  // wrapped so they can never fail the client's upload. The completion
+  // email fires only on the transition into "complete".
+  try {
+    await notifications.notifyUpload({
+      user: data.user,
+      client: data.client,
+      request: data.request,
+      item,
+      fileName: originalName,
+    });
+    if (!wasComplete && newStatus === 'complete') {
+      await notifications.notifyRequestComplete({
+        user: data.user,
+        client: data.client,
+        request: data.request,
+      });
+    }
+  } catch (err) {
+    console.error('upload notification failed:', err.message);
+  }
   return back(`Received: ${originalName}. Thank you!`);
 }
 
@@ -382,9 +418,14 @@ async function handleDownload(req, res, user, requestId, uploadId) {
   if (!request) return send(res, 404, 'Not found');
   const upload = await db.findUploadById(Number(uploadId));
   if (!upload || upload.request_id !== request.id) return send(res, 404, 'Not found');
-  const fullPath = nodePath.join(db.DATA_DIR, upload.rel_path);
-  if (!fs.existsSync(fullPath)) return send(res, 404, 'File is missing on the server.');
-  const data = fs.readFileSync(fullPath);
+  // Bytes come from Blob when the record has a blob URL, from disk
+  // otherwise (older local records keep working).
+  let data;
+  try {
+    data = await storage.readUploadBytes(upload);
+  } catch {
+    return send(res, 404, 'File is missing on the server.');
+  }
   sendBuffer(res, 200, data, {
     'Content-Type': upload.content_type || 'application/octet-stream',
     'Content-Disposition': `attachment; filename="${upload.original_name.replace(/"/g, '')}"`,
@@ -402,8 +443,12 @@ async function handleZip(req, res, user, requestId) {
   const usedNames = new Set();
   const files = [];
   for (const upload of uploads) {
-    const fullPath = nodePath.join(db.DATA_DIR, upload.rel_path);
-    if (!fs.existsSync(fullPath)) continue;
+    let bytes;
+    try {
+      bytes = await storage.readUploadBytes(upload);
+    } catch {
+      continue; // bytes unavailable (deleted locally / provider error): skip, as before
+    }
     const item = itemById.get(upload.item_id);
     let name = `${slug(client ? client.name : 'client')}/${slug(item ? item.label : 'document')}/${upload.original_name}`;
     let n = 2;
@@ -413,7 +458,7 @@ async function handleZip(req, res, user, requestId) {
       name = `${base.slice(0, base.length - ext.length)} (${n++})${ext}`;
     }
     usedNames.add(name);
-    files.push({ name, data: fs.readFileSync(fullPath), mtime: new Date(upload.uploaded_at) });
+    files.push({ name, data: bytes, mtime: new Date(upload.uploaded_at) });
   }
   const zip = createZip(files);
   sendBuffer(res, 200, zip, {
@@ -426,6 +471,13 @@ async function handleZip(req, res, user, requestId) {
 async function handleRequestDelete(req, res, user, requestId) {
   const request = await loadOwnedRequest(user, requestId);
   if (request) {
+    // Remove the stored bytes per upload (Blob objects via the API,
+    // disk files directly), then any leftover local directory, then
+    // the database rows. Storage cleanup is best-effort.
+    const uploads = await db.listUploadsByRequest(request.id);
+    for (const upload of uploads) {
+      await storage.deleteUpload(upload);
+    }
     const dir = nodePath.join(UPLOADS_DIR, String(user.id), String(request.client_id), String(request.id));
     fs.rmSync(dir, { recursive: true, force: true });
     await db.deleteRequest(request.id, user.id);

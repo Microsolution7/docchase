@@ -300,6 +300,7 @@ module.exports = {
   processDueReminders,
   processRecurring,
   startWorker,
+  baseUrl,
   uploadLink,
   firstOfNextMonthIso,
   addOneMonthIso,
